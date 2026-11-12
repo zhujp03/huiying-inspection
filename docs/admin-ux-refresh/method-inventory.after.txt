@@ -1,0 +1,4 @@
+   9 method: "DELETE"
+  10 method: "PATCH"
+  14 method: "POST"
+   2 method: "PUT"
