@@ -158,3 +158,21 @@ fill 最多不得分数——原步骤与本 WP 后的布局一致，原样通�
 expect 计数（改后实测 `grep -c "expect("`）：admin 206（基线 204，+2 来自 #2/#3 各 +1 条默认视图
 count(3) 断言）、admin-recovery 151（基线 151）、admin-routing 296（基线 296）、
 admin-campaign-ordering 12（基线 12）——只增不减，断言零删零放宽。
+
+## WP3-G（导航分组 + 导出中心空态 + 文案统一）—— e2e 零改动
+
+排查结论：本 WP 全部 UI 变化均无既有 e2e 挂点，测试文件未改（断言零增删零放宽）。
+
+- 眉标 5 处改名（人员管理→用户管理 ×2、运营管理→提交记录、数据导出→导出中心、安全与审计→
+  操作审计）：`grep -rn "运营管理\|人员管理\|数据导出\|安全与审计" tests/e2e/*.spec.js` 仅命中
+  admin-recovery.spec.js:436 注释里的「运营管理员」（角色描述，非断言）。眉标是 PageHeader 内
+  span，四个 spec 全部用 getByRole("button") 定位侧栏项，不读眉标文本。
+- 导出中心空态卡片：admin.spec.js:110 `getByText(/还没有导出记录/)` 为子串正则，新标题
+  「还没有导出记录」仍命中（同一断言、同一文本节点 strong，只换外围结构）。
+- 侧栏分组：组标题 span.nav-group-label aria-hidden 不可聚焦；按钮仍为 nav 直接子节点（Fragment
+  平铺），admin-routing.spec.js:30 `.admin-sidebar` 内 getByRole("button", { name }) 与 :17-22
+  菜单→路径表不受影响。
+- SubmissionDetail 注释修正仅注释行，无 DOM 变化。
+
+expect 计数（改后实测见 WP3-G 交付报告）：admin 206 / admin-recovery 151 / admin-routing 296 /
+admin-campaign-ordering 12，与 WP3-F 后基线一致（本 WP 未增删任何断言）。
