@@ -1,0 +1,36 @@
+ask({ title: "创建单次打卡豁免？"
+ask({ title: "撤销这次打卡豁免？"
+ask({ title: "添加题目"
+askReason(ask, { title: "不批准这次申请？"
+askReason(ask, { title: "停用这名探店员？"
+askReason(ask, { title: "取消这条指派？"
+askReason(ask, { title: "启用这名探店员？"
+askReason(ask, { title: "撤销这次打卡豁免？"
+askReason(ask, { title: "整体取消任务？"
+askReason(ask, { title: "重新打开申请？"
+askReason(ask, { title: `停用这名${isInspectorTab ? "
+askReason(ask, { title: `启用这名${isInspectorTab ? "
+run({ title: "保存题目设置？"
+run({ title: "创建并发布这个问卷版本？"
+run({ title: "创建这个问卷版本？"
+run({ title: "删除这个任务？"
+run({ title: "删除这个账号？"
+run({ title: "删除这个问卷版本？"
+run({ title: "删除这家门店？"
+run({ title: "删除这条未发布指派？"
+run({ title: "发布这个任务？"
+run({ title: "发布这个任务？"
+run({ title: "发布这个问卷版本？"
+run({ title: "复制为新草稿？"
+run({ title: "导出当前结果？"
+run({ title: "批准这名探店员？"
+run({ title: "重新导出？"
+run({ title: `${direction === "
+run({ title: `${question.enabled ? "
+run({ title: `停用分类「${category.name}」？`
+run({ title: `停用品牌「${brand.name}」？`
+run({ title: `删除分类「${category.name}」？`
+run({ title: `删除品牌「${brand.name}」？`
+run({ title: `删除第 ${question.number} 题？`
+run({ title: `启用分类「${category.name}」？`
+run({ title: `启用品牌「${brand.name}」？`
