@@ -476,7 +476,7 @@ test("干净页面上的脏弹窗：返回确认后导航且弹窗不残留", as
 test("干净弹窗直接关闭，不误报底层脏态", async ({ page }) => {
   await login(page);
   await page.getByRole("button", { name: "门店管理" }).click();
-  await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑范围" }).click();
+  await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑" }).click();
   await expect(page.getByRole("heading", { name: "编辑门店和范围" })).toBeVisible();
   await page.getByRole("button", { name: "新建品牌" }).click(); // 未输入任何内容 → 干净弹窗
   await page.getByRole("button", { name: "取消", exact: true }).click();
@@ -487,7 +487,9 @@ test("干净弹窗直接关闭，不误报底层脏态", async ({ page }) => {
 test("表单弹窗保存失败保持弹窗、内容与保护", async ({ page }) => {
   await login(page);
   await page.getByRole("button", { name: "门店管理" }).click();
-  await page.getByRole("button", { name: "新建品牌" }).click();
+  // WP3-E：品牌面板折叠头（role=button，可访问名含「新建品牌」）与折叠头内「新建品牌」按钮
+  // 子串同名，需 exact 锚定面板操作按钮本身。
+  await page.getByRole("button", { name: "新建品牌", exact: true }).click();
   await page.getByLabel("品牌名称").fill("失败品牌");
   await page.route("**/api/admin/brands", (route) => route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ error: { code: "SERVICE_DOWN", message: "服务暂时不可用，请稍后重试", requestId: "fixture-request" } }) }));
   await page.getByRole("button", { name: "确认" }).click();
@@ -534,7 +536,7 @@ test("保存成功解除脏态：创建并发布后回列表不再拦截", async
 test("加载完成后的干净编辑器不误报脏态", async ({ page }) => {
   await login(page);
   await page.getByRole("button", { name: "门店管理" }).click();
-  await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑范围" }).click();
+  await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑" }).click();
   await expect(page).toHaveURL(/\/admin\/stores\/store-one\/edit$/);
   await expect(page.getByRole("heading", { name: "编辑门店和范围" })).toBeVisible();
   await page.goBack(); // 异步水合（区域/品牌加载）不算编辑：直接返回，无确认弹窗
@@ -545,7 +547,7 @@ test("加载完成后的干净编辑器不误报脏态", async ({ page }) => {
 test("字段改回原值后不再视为脏", async ({ page }) => {
   await login(page);
   await page.getByRole("button", { name: "门店管理" }).click();
-  await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑范围" }).click();
+  await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑" }).click();
   await expect(page.getByRole("heading", { name: "编辑门店和范围" })).toBeVisible();
   await page.getByLabel("门店名称").fill("临时改名");
   await page.getByLabel("门店名称").fill("静安嘉里中心店"); // 改回原值
@@ -557,7 +559,7 @@ test("字段改回原值后不再视为脏", async ({ page }) => {
 test("保存失败保留脏态拦截", async ({ page }) => {
   await login(page);
   await page.getByRole("button", { name: "门店管理" }).click();
-  await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑范围" }).click();
+  await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑" }).click();
   await expect(page.getByRole("heading", { name: "编辑门店和范围" })).toBeVisible();
   await page.getByLabel("门店名称").fill("改过的门店名");
   await page.route("**/api/admin/stores/store-one", (route) => route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ error: { code: "SERVICE_DOWN", message: "服务暂时不可用，请稍后重试", requestId: "fixture-request" } }) }));
@@ -716,14 +718,14 @@ test("门店品牌筛选在编辑往返（站内/浏览器返回/新建）后保
   await expect(page.getByRole("row", { name: /浦东世纪公园店/ })).toHaveCount(0);
   await expect(page.getByText("压测门店 227 号店")).toHaveCount(0);
   // 站内返回：筛选与行集保持
-  await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑范围" }).click();
+  await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑" }).click();
   await expect(page).toHaveURL(/\/admin\/stores\/store-one\/edit\?list=/);
   await page.getByRole("button", { name: "返回门店列表" }).click();
   await expect(page).toHaveURL(/\/admin\/stores\?brandId=1a6fd7a0-1111-4111-8111-000000000001$/);
   await expect(page.getByRole("row", { name: /静安嘉里中心店/ })).toBeVisible();
   await expect(page.getByRole("row", { name: /浦东世纪公园店/ })).toHaveCount(0);
   // 浏览器返回同样保持
-  await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑范围" }).click();
+  await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑" }).click();
   await page.goBack();
   await expect(page).toHaveURL(/\/admin\/stores\?brandId=1a6fd7a0-1111-4111-8111-000000000001$/);
   await expect(page.getByRole("row", { name: /静安嘉里中心店/ })).toBeVisible();

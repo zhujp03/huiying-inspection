@@ -127,7 +127,7 @@ test.describe("admin 会话过期与编辑器恢复", () => {
     await page.addInitScript(TMAP_STUB);
     await login(page);
     await page.getByRole("button", { name: "门店管理" }).click();
-    await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑范围" }).click();
+    await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑" }).click();
     await expect(page.getByLabel("门店名称")).toHaveValue("静安嘉里中心店");
     await page.getByLabel("门店名称").fill("静安嘉里中心店（服务失败编辑）");
     await page.getByLabel("打卡半径（米）").fill("420");
@@ -148,7 +148,7 @@ test.describe("admin 会话过期与编辑器恢复", () => {
     await page.addInitScript(TMAP_STUB);
     await login(page);
     await page.getByRole("button", { name: "门店管理" }).click();
-    await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑范围" }).click();
+    await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑" }).click();
     await page.getByLabel("门店名称").fill("我的冲突版本");
     await page.request.post(fixtureControl, { data: { storeSaveConflicts: 1 } });
     await page.getByRole("button", { name: "保存门店" }).click();
@@ -173,7 +173,7 @@ test.describe("admin 会话过期与编辑器恢复", () => {
     await page.addInitScript(TMAP_STUB);
     await login(page);
     await page.getByRole("button", { name: "门店管理" }).click();
-    await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑范围" }).click();
+    await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑" }).click();
     await page.getByLabel("门店名称").fill("过期恢复编辑门店");
     await page.request.post(fixtureControl, { data: { storeSaveUnauthorized: 1, expireOnMe: 1 } }); // 401 建模真实失效：身份核对探测同样被拒
     await page.getByRole("button", { name: "保存门店" }).click();
@@ -200,7 +200,7 @@ test.describe("admin 会话过期与编辑器恢复", () => {
     await page.addInitScript(TMAP_STUB);
     await login(page);
     await page.getByRole("button", { name: "门店管理" }).click();
-    await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑范围" }).click();
+    await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑" }).click();
     await page.getByLabel("门店名称").fill("仅限前账号可见的草稿");
     await page.request.post(fixtureControl, { data: { storeSaveUnauthorized: 1, expireOnMe: 1 } }); // 401 建模真实失效
     await page.getByRole("button", { name: "保存门店" }).click();
@@ -221,7 +221,7 @@ test.describe("admin 会话过期与编辑器恢复", () => {
     await page.addInitScript(TMAP_STUB);
     await login(page);
     await page.getByRole("button", { name: "门店管理" }).click();
-    await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑范围" }).click();
+    await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑" }).click();
     await page.getByLabel("门店名称").fill("CSRF 恢复门店");
     await page.request.post(fixtureControl, { data: { csrfRejects: 1 } });
     await page.getByRole("button", { name: "保存门店" }).click();
@@ -318,7 +318,7 @@ test.describe("admin 会话过期与编辑器恢复", () => {
     await page.getByRole("button", { name: "门店管理" }).click();
     await expect(page.getByRole("row", { name: /静安嘉里中心店/ })).toBeVisible(); // 列表页自身的区域请求先行完成
     await page.request.post(fixtureControl, { data: { regionsFailures: 2 } }); // dev StrictMode 双发（首个被 abort 但服务端已计数）
-    await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑范围" }).click();
+    await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑" }).click();
     await expect(page.getByText("区域列表加载失败：服务暂时不可用")).toBeVisible();
     await page.getByRole("button", { name: "重试" }).click();
     // 重试成功：区域级联恢复（含该门店已选区县），其他字段原样保留
@@ -335,7 +335,7 @@ test.describe("admin 会话过期与编辑器恢复", () => {
     await page.getByRole("button", { name: "门店管理" }).click();
     await expect(page.getByRole("row", { name: /静安嘉里中心店/ })).toBeVisible(); // 列表页自身的区域请求先行完成
     await page.request.post(fixtureControl, { data: { regionsUnauthorized: 2, expireOnMe: 2 } }); // dev StrictMode 双发（首个被 abort 但服务端已计数）+ 身份核对探测同样被拒
-    await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑范围" }).click();
+    await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑" }).click();
     await expect(page.getByRole("heading", { name: "登录已过期，请重新登录" })).toBeVisible();
     await page.getByLabel("管理员账号").fill("ops");
     await page.getByLabel("密码").fill("correct-password");
@@ -355,7 +355,7 @@ test.describe("admin 会话过期与编辑器恢复", () => {
     await page.addInitScript(TMAP_STUB);
     await login(page);
     await page.getByRole("button", { name: "门店管理" }).click();
-    await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑范围" }).click();
+    await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑" }).click();
     let patchCount = 0;
     page.on("request", (r) => { if (r.method() === "PATCH" && r.url().includes("/api/admin/stores/")) patchCount += 1; });
     await page.getByLabel("门店名称").fill("跨标签竞态门店");
@@ -385,7 +385,7 @@ test.describe("admin 会话过期与编辑器恢复", () => {
     await page.addInitScript(TMAP_STUB);
     await login(page);
     await page.getByRole("button", { name: "门店管理" }).click();
-    await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑范围" }).click();
+    await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑" }).click();
     await page.getByLabel("门店名称").fill("迟到401竞态门店");
     await page.request.post(fixtureControl, { data: { storeSaveUnauthorized: 1, storeSaveUnauthorizedDelayMs: 3000 } });
     await page.getByRole("button", { name: "保存门店" }).click();
@@ -416,7 +416,7 @@ test.describe("admin 会话过期与编辑器恢复", () => {
     await page.addInitScript(TMAP_STUB);
     await login(page);
     await page.getByRole("button", { name: "门店管理" }).click();
-    await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑范围" }).click();
+    await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑" }).click();
     let patchCount = 0;
     page.on("request", (r) => { if (r.method() === "PATCH" && r.url().includes("/api/admin/stores/")) patchCount += 1; });
     await page.getByLabel("门店名称").fill("禁用存储竞态门店");
@@ -461,7 +461,7 @@ test.describe("admin 会话过期与编辑器恢复", () => {
     await page.addInitScript(TMAP_STUB);
     await login(page);
     await page.getByRole("button", { name: "门店管理" }).click();
-    await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑范围" }).click();
+    await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑" }).click();
     await page.getByLabel("门店名称").fill("禁用存储迟到401门店");
     await page.request.post(fixtureControl, { data: { storeSaveUnauthorized: 1, storeSaveUnauthorizedDelayMs: 3000 } });
     await page.getByRole("button", { name: "保存门店" }).click();
@@ -555,7 +555,7 @@ test.describe("admin 会话过期与编辑器恢复", () => {
     await page.addInitScript(TMAP_STUB);
     await login(page);
     await page.getByRole("button", { name: "门店管理" }).click();
-    await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑范围" }).click();
+    await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑" }).click();
     let patchCount = 0;
     page.on("request", (r) => { if (r.method() === "PATCH" && r.url().includes("/api/admin/stores/")) patchCount += 1; });
     await page.getByLabel("门店名称").fill("探测保持竞态门店");
@@ -634,7 +634,7 @@ test.describe("admin 会话过期与编辑器恢复", () => {
     await page.getByRole("button", { name: "退出登录" }).click(); // 登出在途：4 秒后才结算
     // 在途期间会话过期（保存 401 + 身份核对探测同样被拒）→ 遮罩 → 新登录（新认证意图取消在途登出）
     await page.getByRole("button", { name: "门店管理" }).click();
-    await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑范围" }).click();
+    await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑" }).click();
     await page.request.post(fixtureControl, { data: { storeSaveUnauthorized: 1, expireOnMe: 1 } });
     await page.getByLabel("门店名称").fill("新登录可用门店");
     await page.getByRole("button", { name: "保存门店" }).click();

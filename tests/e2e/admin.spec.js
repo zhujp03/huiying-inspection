@@ -363,7 +363,7 @@ test("审批默认待审核并支持已批准、未通过和已停用筛选", as
 test("门店编辑展示地图业务失败和启停控件", async ({ page }, testInfo) => {
   await login(page);
   await page.getByRole("button", { name: "门店管理" }).click();
-  await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑范围" }).click();
+  await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑" }).click();
   await expect(page.locator(".map-footer").getByText("地图服务尚未配置，请联系管理员")).toBeVisible();
   await expect(page.getByRole("checkbox", { name: "门店启用，可创建新任务" })).toBeChecked();
   await page.screenshot({ path: testInfo.outputPath("admin-store-map-unconfigured.png"), fullPage: true });
