@@ -1212,3 +1212,12 @@ button:active { transform: translateY(1px); }
     transition-duration: 80ms !important;
   }
 }
+
+/* ============ WP3-A 运营概览：指标卡分组（只追加） ============
+   指标卡分「待处理」（上）与「概况」（下）两组：组标题 13px/600 slate-600，
+   位于上组之上、两组之间（组间间距由 .metric-grid 自身 margin-bottom 提供）；
+   下组视觉弱化（visual-direction 层级语言降一档）：数值 28/650 → 22/600、
+   图标 20/fill → 18/regular（JSX 侧）、卡片底由白改 slate-50（压平融入页面，靠描边定形）。 */
+.metric-group-title { margin: 0 0 var(--space-2); color: var(--color-fg-secondary); font-size: 13px; font-weight: 600; }
+.metric-card--secondary { background: var(--color-bg); }
+.metric-card--secondary > strong { font-size: 22px; font-weight: 600; }

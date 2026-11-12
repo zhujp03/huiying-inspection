@@ -307,7 +307,10 @@ function LoadMorePager({ rows, hasMore, loadingMore, moreError, onLoadMore, unit
 }
 
 function Overview({ setPage }) {
-  // 数据看板：按当前角色与可见范围统计；任一接口无权限或失败时对应卡片显示「—」，不影响其他卡片。
+  // 卡片按权限显隐自取（映射与 NAV 一致）：无权限的卡片整卡不渲染，组内全空则连组标题一起隐藏。
+  const { session } = useAdminAuth();
+  const permissionSet = new Set(session.user.permissions || []);
+  // 数据看板：按当前角色与可见范围统计；无权限的接口对应卡片已被隐藏（请求仍会发出并被拒，忽略即可），不影响其他卡片。
   const [stats, setStats] = useState(null);
   // 功能开关只读展示：来自公开 client-config（features.receiptOcr 由部署配置 OCR_PROVIDER 决定）。
   // 仅展示，不提供修改入口；获取失败显示「状态未知」，不影响概览其他内容。
@@ -345,16 +348,33 @@ function Overview({ setPage }) {
     });
     return () => { active = false; };
   }, []);
-  const cards = [
-    { label: "待审核申请", value: stats?.pendingRegistrations, icon: Users, page: "users" },
-    { label: "待发布任务", value: stats?.draftCampaigns, icon: CalendarBlank, page: "campaigns" },
-    { label: "进行中任务", value: stats?.inProgressCampaigns, icon: CalendarBlank, page: "campaigns" },
-    { label: "逾期指派", value: stats?.overdueAssignments, icon: WarningCircle, page: "campaigns" },
-    { label: "已发布问卷", value: stats?.publishedVersions, icon: ClipboardText, page: "questionnaires" },
-    { label: "门店", value: stats?.storeCount, icon: Storefront, page: "stores" },
-    { label: "累计提交", value: stats?.submissions, icon: FileText, page: "submissions" },
+  // 指标卡分两组：「待处理」（需尽快跟进的事项）在上、「概况」（全局规模数字）在下。
+  // 下组视觉弱化（metric-card--secondary：数值 22px、图标 18/regular、卡片底 slate-50，见 visual-direction 层级语言）。
+  const metricGroups = [
+    {
+      title: "待处理",
+      cards: [
+        { label: "待审核申请", value: stats?.pendingRegistrations, icon: Users, page: "users", permission: "user:manage" },
+        { label: "待发布任务", value: stats?.draftCampaigns, icon: CalendarBlank, page: "campaigns", permission: "campaign:manage" },
+        { label: "逾期指派", value: stats?.overdueAssignments, icon: WarningCircle, page: "campaigns", permission: "campaign:manage" },
+      ],
+    },
+    {
+      title: "概况",
+      muted: true,
+      cards: [
+        { label: "进行中任务", value: stats?.inProgressCampaigns, icon: CalendarBlank, page: "campaigns", permission: "campaign:manage" },
+        { label: "已发布问卷", value: stats?.publishedVersions, icon: ClipboardText, page: "questionnaires", permission: "questionnaire:manage" },
+        { label: "门店", value: stats?.storeCount, icon: Storefront, page: "stores", permission: "store:manage" },
+        { label: "累计提交", value: stats?.submissions, icon: FileText, page: "submissions", permission: "submission:read" },
+      ],
+    },
   ];
-  return <><PageHeader eyebrow="运营概览" title="暗访执行工作台" description="以下数字按你的角色和可见范围实时统计，点击卡片可直接进入对应功能。" /><section className="metric-grid">{cards.map(({ label, value, icon: Icon, page }) => <button key={label} className="metric-card" onClick={() => setPage(page)}><Icon size={20} /><strong>{value ?? "—"}</strong><span>{label}</span></button>)}</section><section className="overview-grid"><div className="panel panel--wide"><div className="panel-heading"><div><h2>最近提交</h2></div><button className="admin-secondary" onClick={() => setPage("submissions")}>查看全部</button></div>{stats?.recentSubmissions?.length ? <div className="recent-submissions">{stats.recentSubmissions.map((row) => <div key={row.id}><span className="rs-name">{row.inspectorName}</span><span className="rs-task">{row.taskName}</span><span className="rs-score">{row.scoreRate}</span><span className="rs-time">{formatTime(row.submittedAt)}</span></div>)}</div> : <div className="empty-business"><strong>{stats ? "还没有提交记录" : "正在加载…"}</strong></div>}</div><div className="panel"><div className="panel-heading"><div><h2>功能开关</h2></div></div><div className="feature-flags"><div className="feature-flag"><span>小票识别（OCR）</span><StatusBadge tone={ocrFlag === true ? "success" : "neutral"}>{ocrFlag === null ? "读取中…" : ocrFlag === "error" ? "状态未知" : ocrFlag ? "已开启" : "未开启"}</StatusBadge></div><p className="feature-flag-hint">开启后探店员可在菜品页识别小票并带入菜品；本开关由服务端部署配置 OCR_PROVIDER 控制，修改 .env 并重启服务后立即生效，无需小程序发版。</p></div></div></section></>;
+  return <><PageHeader eyebrow="运营概览" title="暗访执行工作台" description="以下数字按你的角色和可见范围实时统计，点击卡片可直接进入对应功能。" />{metricGroups.map(({ title, muted, cards: groupCards }) => {
+    const visibleCards = groupCards.filter((card) => permissionSet.has(card.permission));
+    if (!visibleCards.length) return null;
+    return <div key={title}><h2 className="metric-group-title">{title}</h2><div className="metric-grid">{visibleCards.map(({ label, value, icon: Icon, page }) => <button key={label} className={muted ? "metric-card metric-card--secondary" : "metric-card"} onClick={() => setPage(page)}><Icon size={muted ? 18 : 20} weight={muted ? "regular" : "fill"} /><strong>{value ?? "—"}</strong><span>{label}</span></button>)}</div></div>;
+  })}<section className="overview-grid"><div className="panel panel--wide"><div className="panel-heading"><div><h2>最近提交</h2></div><button className="admin-secondary" onClick={() => setPage("submissions")}>查看全部</button></div>{stats?.recentSubmissions?.length ? <div className="recent-submissions">{stats.recentSubmissions.map((row) => <div key={row.id}><span className="rs-name">{row.inspectorName}</span><span className="rs-task">{row.taskName}</span><span className="rs-score">{row.scoreRate}</span><span className="rs-time">{formatTime(row.submittedAt)}</span></div>)}</div> : <div className="empty-business"><strong>{stats ? "还没有提交记录" : "正在加载…"}</strong></div>}</div><div className="panel"><div className="panel-heading"><div><h2>功能开关</h2></div></div><div className="feature-flags"><div className="feature-flag"><span>小票识别（OCR）</span><StatusBadge tone={ocrFlag === true ? "success" : "neutral"}>{ocrFlag === null ? "读取中…" : ocrFlag === "error" ? "状态未知" : ocrFlag ? "已开启" : "未开启"}</StatusBadge></div><p className="feature-flag-hint">开启后探店员可在菜品页识别小票并带入菜品；由技术人员在服务端配置，如需开启请联系技术支持。</p></div></div></section></>;
 }
 
 function UsersPage({ tab: tabParam, onTab, onNew, onEdit, run, ask, setToast }) {
