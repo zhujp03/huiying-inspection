@@ -344,12 +344,20 @@ test("审批默认待审核并支持已批准、未通过和已停用筛选", as
   await page.getByRole("button", { name: "用户管理" }).click();
   await page.getByRole("button", { name: /注册审批/ }).click();
   await expect(page.locator(".registration-panel").getByText("周雨晴")).toBeVisible();
+  // WP3-D：注册行的停用/启用换「去账号管理」链接（仅 approved_active / disabled 且有 userId 的行）
+  await expect(page.locator(".registration-panel").getByRole("button", { name: "去账号管理" })).toHaveCount(0);
   await page.locator(".registration-panel").getByRole("button", { name: "已批准 1" }).click();
   await expect(page.locator(".registration-panel").getByText("陈一帆")).toBeVisible();
+  await expect(page.locator(".registration-panel").getByRole("button", { name: "去账号管理" })).toHaveCount(1);
   await page.locator(".registration-panel").getByRole("button", { name: "未通过 1" }).click();
   await expect(page.locator(".registration-panel").getByText("孙可欣")).toBeVisible();
+  await expect(page.locator(".registration-panel").getByRole("button", { name: "去账号管理" })).toHaveCount(0);
   await page.locator(".registration-panel").getByRole("button", { name: "已停用 1" }).click();
   await expect(page.locator(".registration-panel").getByText("赵书瑞")).toBeVisible();
+  await expect(page.locator(".registration-panel").getByRole("button", { name: "去账号管理" })).toHaveCount(1);
+  // 点击落在该注册行对应用户的编辑页（URL 用 userId 而非申请记录 id）
+  await page.locator(".registration-panel").getByRole("button", { name: "去账号管理" }).click();
+  await expect(page).toHaveURL(/\/admin\/users\/user-four\/edit$/);
 });
 
 test("门店编辑展示地图业务失败和启停控件", async ({ page }, testInfo) => {
@@ -397,7 +405,9 @@ test("用户管理支持删除账号且确认后提示成功", async ({ page }) 
   await login(page);
   await page.getByRole("button", { name: "用户管理" }).click();
   const row = page.getByRole("row", { name: /周雨晴/ });
-  await row.getByRole("button", { name: "删除" }).click();
+  // WP3-D：行内「删除」收进「更多」菜单（先开菜单再点 menuitem，role 从 button 变 menuitem）
+  await row.getByRole("button", { name: "更多" }).click();
+  await page.getByRole("menuitem", { name: "删除" }).click();
   await expect(page.getByText("删除这个账号？")).toBeVisible();
   await page.getByRole("button", { name: "确认" }).click();
   await expect(page.getByText("账号已删除")).toBeVisible();

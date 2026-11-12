@@ -1240,3 +1240,25 @@ button:active { transform: translateY(1px); }
 .table-actions .more-menu__item--danger .more-menu__icon { color: var(--color-danger); }
 .table-actions .more-menu__item--danger:hover, .table-actions .more-menu__item--danger:focus-visible { color: var(--color-danger-hover); background: var(--color-danger-soft); }
 .table-actions .more-menu__item--danger:hover .more-menu__icon, .table-actions .more-menu__item--danger:focus-visible .more-menu__icon { color: var(--color-danger-hover); }
+
+/* ============ WP3-D 用户管理（只追加） ============
+   1) 探员/管理员 tab 关键字搜索框（status-tabs 之下、表格面板之上）：纯前端过滤已加载行，
+      框下小字提示「仅在已加载的 N 条中搜索」（12px slate-500，spec 口径）。
+   2) MoreMenu 项 disabled 置灰：MoreMenu.jsx WP3-D 扩展渲染 .more-menu__item--disabled
+      （原生 disabled + aria-disabled="true"），这里给置灰与不可点光标。选择器带
+      .table-actions .…--danger 组合（≥0,3,0）以压过上方 WP3-B 的危险项保红规则——
+      用户管理行「停用」可同时是 danger + disabled（self 保护），disabled 态必须仍显置灰。 */
+.list-search { margin-bottom: var(--space-4); display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.list-search input { width: min(100%, 320px); height: var(--control-h); padding: 0 10px; border: 1px solid var(--color-border-strong); border-radius: var(--radius-sm); background: var(--color-surface); color: var(--color-fg); font-size: 13px; transition: border-color var(--dur-fast) ease, box-shadow var(--dur-fast) ease; }
+.list-search input::placeholder { color: var(--color-fg-disabled); }
+.list-search input:hover { border-color: var(--color-border-hover); }
+.list-search input:focus { outline: none; border-color: var(--color-ring); box-shadow: var(--focus-ring); }
+.list-search small { font-size: 12px; line-height: 1.5; color: var(--color-fg-muted); }
+.more-menu__item--disabled, .more-menu__item--disabled:hover, .more-menu__item--disabled:focus-visible,
+.table-actions .more-menu__item--danger.more-menu__item--disabled,
+.table-actions .more-menu__item--danger.more-menu__item--disabled:hover,
+.table-actions .more-menu__item--danger.more-menu__item--disabled:focus-visible { color: var(--color-fg-disabled); background: transparent; cursor: not-allowed; }
+.more-menu__item--disabled .more-menu__icon,
+.table-actions .more-menu__item--danger.more-menu__item--disabled .more-menu__icon,
+.table-actions .more-menu__item--danger.more-menu__item--disabled:hover .more-menu__icon,
+.table-actions .more-menu__item--danger.more-menu__item--disabled:focus-visible .more-menu__icon { color: var(--color-fg-disabled); }

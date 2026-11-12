@@ -90,3 +90,36 @@ select（组件替换后 selectOption 报 "Element is not a <select> element"，
 expect 计数（改后实测 `grep -c "expect("`）：admin 199（基线 199）、admin-recovery 151（基线 151）、admin-routing 296（基线 296）、admin-campaign-ordering 12（基线 12）——全部持平不降；test 数 36/24/62/1 不减（主控更正：原文误写 26/63，Reviewer 复核实测 24/62，与基线一致）。
 
 
+
+# e2e 改动登记（WP3-D：用户管理搜索框 + 行操作收拢 + 注册行换链接）
+
+基线：commit 4b06c14（WP3-B 合入后）。规则：断言一个不删、不放宽；每处改动附理由。
+改动文件：仅 `tests/e2e/admin.spec.js`。`admin-recovery.spec.js`、`admin-routing.spec.js`、
+`admin-campaign-ordering.spec.js` 无用户管理行操作交互（routing 仅经 MENU_PAGES 点导航进
+/admin/users，本 WP 渲染为纯新增搜索框，不影响任何既有断言），确认无需改。
+
+组件前提：探员/管理员行操作由「编辑/停用/启用/删除」平铺改为主操作（编辑+启用）+「更多」
+菜单（停用/删除，self 时菜单项 disabled+title）；注册审批行 approved_active/disabled 的
+「停用/启用」按钮删除、换「去账号管理」链接（C3 批准）。fixture 无 self 行（登录态 id 为
+`admin-<role>`，列表行 id 不含），故无 disabled 菜单项场景的既有用例需要适配；注册审批行
+原「停用/启用」按钮无任何点击型用例（仅状态筛选文本断言），无 B 类适配对象，链接行为按
+spec「等价能力验证」以新增断言覆盖。
+
+| # | 位置（改后行号） | 用例 | 类别 | 改法 | 理由 |
+|---|---|---|---|---|---|
+| 1 | admin.spec.js:408-410（主控更正：原文 400-402 系插入 N1 前行号） | 用户管理支持删除账号且确认后提示成功 | B | 行内「删除」直点 → `row.getByRole("button", { name: "更多" })` → `page.getByRole("menuitem", { name: "删除" })` | 删除收进菜单（role button→menuitem、仅展开时在 DOM）；确认弹窗与成功 toast 断言原样未动，删除请求（DELETE + {revision}）不变 |
+
+新增断言（非适配，N 类；spec 第 4 条「等价能力验证」的自动化证据）：
+
+| # | 位置 | 内容 | 理由 |
+|---|---|---|---|
+| N1 | admin.spec.js「审批默认待审核并支持已批准、未通过和已停用筛选」 | 待审核/未通过筛选下 `去账号管理` count=0；已批准/已停用筛选下 count=1（+2×2=4 条 expect）；已停用筛选下点击链接并断言 URL 落在 `/admin/users/user-four/edit`（+1 条 expect） | 锁定链接出现条件（`row.userId && (approved_active || disabled)`）与 userId 导航目标（fixture 申请行 id 为 registration-four，若误用 row.id 则 URL 断言必失败）；fixture 用户表无 user-two/user-four（GET 404 是既有 fixture 数据边界，真实后端必然存在，见 investigation-C3 §2.3），故只断 URL 不断编辑页内容。原 8 条筛选断言全部原样未动 |
+
+未受影响（确认无需改）：探员/管理员 tab 的「编辑」「启用」直点语义不变（本套件无用例点
+用户行「停用」；fixture 也无 disable/enable 端点，原平铺按钮时代同样无用例覆盖）、注册审批
+批准/不批准/重新打开（本套件无用例点击，筛选断言原样）、`.registration-panel` 内部结构保留、
+任务列表 WP3-B 的全部「更多」点击（菜单结构未变）。
+
+expect 计数（改后实测 `grep -c "expect("`）：admin 204（基线 199，+5 全部来自 N1）、
+admin-recovery 151（基线 151）、admin-routing 296（基线 296）、admin-campaign-ordering 12
+（基线 12）——只增不减；test 数：admin 36（不减），其余不变。

@@ -8,7 +8,11 @@ import { DotsThree } from "@phosphor-icons/react";
 // ↑↓/Home/End 在菜单项间移动、Tab/Shift+Tab 关闭、点击菜单外关闭。
 // 纯展示组件：不发任何请求，点击菜单项先关菜单再调 item.onClick()。
 // MoreMenu({ items, triggerLabel = "更多", align = "end", disabled = false, note = "" })
-// items: [{ key, label, onClick, danger?, icon? }]
+// items: [{ key, label, onClick, danger?, icon?, disabled?, title? }]
+// disabled/title（WP3-D 扩展）：disabled 项渲染原生 disabled 属性 + aria-disabled="true"
+// + 置灰类（.more-menu__item--disabled，样式见 styles.css WP3-D 段），键盘导航（含键盘
+// 打开时落焦首项）跳过 disabled 项；title 透传为菜单项 button 的原生 title 提示
+// （用户管理 self 保护：不能停用/删除当前登录的账号）。
 // note: 可选说明文字（如区分「删除=硬删」与「整体取消=软取消留痕」），渲染为菜单项列表上方
 // 的非交互小字块（div.more-menu-note role="presentation"）；不传时菜单结构与 WP1 版完全一致。
 // 定位（WP3-B 返工）：菜单经 createPortal 渲染到 document.body（position: fixed），
@@ -96,7 +100,8 @@ export default function MoreMenu({ items, triggerLabel = "更多", align = "end"
   useEffect(() => {
     if (!open || !openByKeyboardRef.current) return;
     openByKeyboardRef.current = false;
-    menuRef.current?.querySelector?.("[role='menuitem']")?.focus();
+    // 落焦首个可用项：disabled 项不可聚焦，选择器直接跳过（WP3-D）
+    menuRef.current?.querySelector?.("[role='menuitem']:not(:disabled)")?.focus();
   }, [open]);
 
   // 打开流程：openMenu 先按触发器 rect + 预估高定位（setPos 与 setOpen 同批），
@@ -116,7 +121,8 @@ export default function MoreMenu({ items, triggerLabel = "更多", align = "end"
     setOpen(false);
     if (refocusTrigger) triggerRef.current?.focus();
   };
-  const menuItems = () => Array.from(menuRef.current?.querySelectorAll?.("[role='menuitem']") || []);
+  // ↑↓/Home/End 导航只在可用项间移动：disabled 项跳过（WP3-D；activeElement 必为可用项，indexOf 不受影响）
+  const menuItems = () => Array.from(menuRef.current?.querySelectorAll?.("[role='menuitem']") || []).filter((node) => !node.disabled);
   const moveFocus = (index) => {
     const nodes = menuItems();
     if (!nodes.length) return;
@@ -154,7 +160,7 @@ export default function MoreMenu({ items, triggerLabel = "更多", align = "end"
       rendered.push(<div key={`${rootId}-separator`} role="separator" className="more-menu__separator" />);
       separatorDone = true;
     }
-    const className = item.danger ? "more-menu__item more-menu__item--danger" : "more-menu__item";
+    const className = `${item.danger ? "more-menu__item more-menu__item--danger" : "more-menu__item"}${item.disabled ? " more-menu__item--disabled" : ""}`;
     rendered.push(
       <button
         key={item.key ?? item.label}
@@ -162,6 +168,9 @@ export default function MoreMenu({ items, triggerLabel = "更多", align = "end"
         role="menuitem"
         tabIndex={-1}
         className={className}
+        disabled={item.disabled ? true : undefined}
+        aria-disabled={item.disabled ? "true" : undefined}
+        title={item.title || undefined}
         onClick={() => { setOpen(false); item.onClick?.(); }}
       >
         {item.icon ? <span className="more-menu__icon" aria-hidden="true">{item.icon}</span> : null}
