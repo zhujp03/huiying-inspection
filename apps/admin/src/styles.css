@@ -225,7 +225,9 @@ body { margin: 0; min-width: 320px; min-height: 100vh; -webkit-font-smoothing: a
 button, a { -webkit-tap-highlight-color: transparent; }
 button:focus-visible, [role="button"]:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible, summary:focus-visible { outline: 2px solid var(--color-ring); outline-offset: 2px; }
 button:active { transform: translateY(1px); }
-::placeholder { color: var(--color-fg-disabled); }
+/* WP4-a：占位符是启用控件上的真实文本，按 4.5:1 校验（slate-400 在白底 2.56:1 不达标，
+   改引 fg-muted＝slate-500，白底 4.76:1）；disabled 控件本身不受 1.4.3 约束，维持原 token */
+::placeholder { color: var(--color-fg-muted); }
 
 /* ============ Inspector 顶栏（.studio-*） ============ */
 .studio { min-height: 100dvh; background: var(--color-bg); }
@@ -294,7 +296,10 @@ button:active { transform: translateY(1px); }
 .row-menu__list button { border: 0; background: transparent; padding: 0 10px; min-height: var(--menu-item-h); text-align: left; font-size: 13px; color: var(--color-fg-secondary); cursor: pointer; border-radius: var(--radius-sm); transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease; }
 .row-menu__list button:hover, .row-menu__list button:focus-visible { background: var(--color-bg); color: var(--color-fg); outline: none; }
 .row-menu__list button.is-danger { color: var(--color-danger); }
-.row-menu__list button.is-danger:hover, .row-menu__list button.is-danger:focus-visible { background: var(--color-danger-soft); color: var(--color-danger-hover); }
+/* WP4-a：danger-hover(red-600) 文字落在 danger-soft(red-50) 底上 4.41:1（<4.5），以下悬停/聚焦
+   组合的文字回退为 danger(red-700)（red-50 上 5.91:1），悬停提示由底色 white→red-50 承担；
+   实底按钮（danger-hover 当底色、白字 4.83:1）不受影响，仍用原 token */
+.row-menu__list button.is-danger:hover, .row-menu__list button.is-danger:focus-visible { background: var(--color-danger-soft); color: var(--color-danger); }
 .toast { position: fixed; right: var(--space-6); bottom: var(--space-6); z-index: var(--z-toast); display: flex; align-items: center; gap: var(--space-2); max-width: min(420px, calc(100vw - var(--space-8))); padding: var(--space-3) var(--space-4); border-radius: var(--radius-md); color: var(--color-fg-on-dark); background: var(--toast-bg); border-left: 3px solid var(--color-success-emphasis); box-shadow: var(--shadow-toast); font-size: 13px; transition: opacity 180ms var(--ease-pop), transform 180ms var(--ease-pop); }
 .toast > svg { color: var(--color-success-emphasis); flex: 0 0 auto; }
 .toast--error { border-left-color: var(--color-danger-emphasis); }
@@ -641,10 +646,10 @@ button:active { transform: translateY(1px); }
 .link-success { color: var(--color-success); }
 .link-success:hover { color: var(--color-success); }
 .link-danger { color: var(--color-danger); }
-.link-danger:hover { color: var(--color-danger-hover); background: var(--color-danger-soft); }
+.link-danger:hover { color: var(--color-danger); background: var(--color-danger-soft); }
 .table-actions button { color: var(--color-fg-secondary); }
 .table-actions button.link-danger { color: var(--color-danger); }
-.table-actions button.link-danger:hover { color: var(--color-danger-hover); background: var(--color-danger-soft); }
+.table-actions button.link-danger:hover { color: var(--color-danger); background: var(--color-danger-soft); }
 .table-actions button:hover { color: var(--color-primary); }
 .table-link { color: var(--color-primary); }
 .table-link:hover { color: var(--color-primary-hover); }
@@ -676,7 +681,7 @@ button:active { transform: translateY(1px); }
 .question-pick-actions button { padding: 3px 9px; border: 1px solid var(--color-border); background: var(--color-surface); color: var(--color-fg-secondary); font-size: 11px; cursor: pointer; display: inline-flex; align-items: center; border-radius: var(--radius-xs); transition: border-color var(--dur-fast) ease, color var(--dur-fast) ease; }
 .question-pick-actions button:hover { border-color: var(--color-border-hover); }
 .question-pick-actions button.link-danger { color: var(--color-danger); border-color: var(--color-danger-soft-border); }
-.question-pick-actions button.link-danger:hover { color: var(--color-danger-hover); background: var(--color-danger-soft); }
+.question-pick-actions button.link-danger:hover { color: var(--color-danger); background: var(--color-danger-soft); }
 .question-pick-empty { margin: 0; padding: var(--space-4) var(--space-3); color: var(--color-fg-muted); font-size: 12px; }
 
 /* ============ 数据看板 / 报表 ============ */
@@ -1173,7 +1178,7 @@ button:active { transform: translateY(1px); }
 .more-menu__item-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .more-menu__item--danger { color: var(--color-danger); }
 .more-menu__item--danger .more-menu__icon { color: var(--color-danger); }
-.more-menu__item--danger:hover, .more-menu__item--danger:focus-visible { background: var(--color-danger-soft); color: var(--color-danger-hover); }
+.more-menu__item--danger:hover, .more-menu__item--danger:focus-visible { background: var(--color-danger-soft); color: var(--color-danger); }
 .more-menu__item--danger:hover .more-menu__icon, .more-menu__item--danger:focus-visible .more-menu__icon { color: var(--color-danger-hover); }
 .more-menu__separator { height: 1px; margin: var(--space-1) calc(-1 * var(--space-1)); background: var(--color-border); }
 
@@ -1183,7 +1188,8 @@ button:active { transform: translateY(1px); }
 .search-select__trigger:hover { border-color: var(--color-border-hover); }
 .search-select__trigger[aria-expanded="true"] { border-color: var(--color-ring); box-shadow: var(--focus-ring); }
 .search-select__trigger:disabled { background: var(--color-bg); border-color: var(--color-border); color: var(--color-fg-disabled); cursor: not-allowed; }
-.search-select__trigger.is-placeholder .search-select__trigger-label { color: var(--color-fg-disabled); }
+/* WP4-a：「请选择」占位态文字同占位符口径改引 fg-muted（slate-500 白底 4.76:1） */
+.search-select__trigger.is-placeholder .search-select__trigger-label { color: var(--color-fg-muted); }
 .search-select__trigger-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .search-select__caret { flex: 0 0 auto; color: var(--color-fg-muted); transition: transform var(--dur-fast) ease; }
 .search-select__caret.is-open { transform: rotate(180deg); }
@@ -1238,7 +1244,7 @@ button:active { transform: translateY(1px); }
    提高限定符到 (0,2,0) 恢复 spec 验收 #6（危险项红色；含 hover/focus 与图标）。 */
 .table-actions .more-menu__item--danger { color: var(--color-danger); }
 .table-actions .more-menu__item--danger .more-menu__icon { color: var(--color-danger); }
-.table-actions .more-menu__item--danger:hover, .table-actions .more-menu__item--danger:focus-visible { color: var(--color-danger-hover); background: var(--color-danger-soft); }
+.table-actions .more-menu__item--danger:hover, .table-actions .more-menu__item--danger:focus-visible { color: var(--color-danger); background: var(--color-danger-soft); }
 .table-actions .more-menu__item--danger:hover .more-menu__icon, .table-actions .more-menu__item--danger:focus-visible .more-menu__icon { color: var(--color-danger-hover); }
 
 /* ============ WP3-D 用户管理（只追加） ============
@@ -1250,7 +1256,7 @@ button:active { transform: translateY(1px); }
       用户管理行「停用」可同时是 danger + disabled（self 保护），disabled 态必须仍显置灰。 */
 .list-search { margin-bottom: var(--space-4); display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
 .list-search input { width: min(100%, 320px); height: var(--control-h); padding: 0 10px; border: 1px solid var(--color-border-strong); border-radius: var(--radius-sm); background: var(--color-surface); color: var(--color-fg); font-size: 13px; transition: border-color var(--dur-fast) ease, box-shadow var(--dur-fast) ease; }
-.list-search input::placeholder { color: var(--color-fg-disabled); }
+.list-search input::placeholder { color: var(--color-fg-muted); }
 .list-search input:hover { border-color: var(--color-border-hover); }
 .list-search input:focus { outline: none; border-color: var(--color-ring); box-shadow: var(--focus-ring); }
 .list-search small { font-size: 12px; line-height: 1.5; color: var(--color-fg-muted); }
@@ -1305,3 +1311,11 @@ button:active { transform: translateY(1px); }
 .exports-empty strong { color: var(--color-fg); font-size: 15px; }
 .exports-empty p { margin: 0 0 6px; }
 .exports-empty-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--space-2); margin-top: var(--space-2); }
+
+/* ===== WP4-a 页面无障碍（只追加，不改既有选择器） =====
+   菜单项键盘焦点补强：.row-menu__list button 与 .more-menu__item 原以 outline:none +
+   底色变化作焦点指示（white→slate-50 过弱，近不可辨），恢复 2px 内嵌 ring（全局同款
+   --color-ring），底色/文字变化保留。MoreMenu 键盘路径本就是 ↑↓/Enter/Esc（Tab 仅关闭），
+   菜单项带 tabIndex=-1，此处不新增 Tab 停留点、零行为变化。 */
+.row-menu__list button:focus-visible,
+.more-menu__item:focus-visible { outline: 2px solid var(--color-ring); outline-offset: -2px; }

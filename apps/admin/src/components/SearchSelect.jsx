@@ -32,6 +32,11 @@ export default function SearchSelect({
   const rootRef = useRef(null);
   const inputRef = useRef(null);
   const triggerRef = useRef(null);
+  // WP4-a 回焦修复：打开态触发按钮被条件渲染卸载（同一位置渲染过滤输入框），
+  // React 卸载时把 triggerRef.current 置回 null，closePanel(true) 里同步 focus() 空转。
+  // 改为登记「待回焦」，等 open=false 的提交完成（触发器重挂载、ref 重新接上）后由 effect 落焦；
+  // props 签名、过滤与键盘逻辑、DOM 结构均不变。
+  const pendingRefocusRef = useRef(false);
   const reactId = useId();
   const rootId = id ?? reactId;
   const listboxId = `${rootId}-listbox`;
@@ -66,6 +71,14 @@ export default function SearchSelect({
   }, [open]);
 
   useEffect(() => {
+    // 关闭回焦（Enter 选中 / Esc）：open=false 的提交已完成、触发器重挂载且 ref 已接上，
+    // 这里落焦才是有效的；打开分支（open=true）直接放行。
+    if (open || !pendingRefocusRef.current) return;
+    pendingRefocusRef.current = false;
+    triggerRef.current?.focus();
+  }, [open]);
+
+  useEffect(() => {
     // 过滤后高亮越界时收敛到最后一项
     if (activeIndex >= filtered.length) setActiveIndex(filtered.length ? filtered.length - 1 : -1);
   }, [filtered, activeIndex]);
@@ -84,10 +97,12 @@ export default function SearchSelect({
     setOpen(true);
   };
   const closePanel = (refocusTrigger) => {
+    // 此刻触发器处于卸载态（ref 为 null），同步 focus() 落不到任何元素；
+    // 先登记待回焦，open→false 渲染提交后由下方 effect 在触发器重挂载完成时落焦。
+    pendingRefocusRef.current = Boolean(refocusTrigger);
     setOpen(false);
     setQuery("");
     setActiveIndex(-1);
-    if (refocusTrigger) triggerRef.current?.focus();
   };
   const select = (option) => {
     if (!option) return;

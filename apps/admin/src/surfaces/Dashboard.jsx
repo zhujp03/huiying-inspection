@@ -179,8 +179,10 @@ export function Dashboard({ setToast }) {
         <label className="admin-field"><span>门店城市</span><select value={filters.cityRegionId} onChange={(event) => { patch("cityRegionId", event.target.value); patch("regionId", ""); }}><option value="">全部城市</option>{cities.map((region) => <option key={region.id} value={region.id}>{region.name}</option>)}</select></label>
         <label className="admin-field"><span>区域</span><select value={filters.regionId} disabled={!filters.cityRegionId} title={filters.cityRegionId ? undefined : "请先选择门店城市"} onChange={(event) => patch("regionId", event.target.value)}><option value="">全部区域</option>{districts.map((region) => <option key={region.id} value={region.id}>{region.name}</option>)}</select>{!filters.cityRegionId && <small className="field-disabled-hint">请先选择城市</small>}</label>
         {/* 门店可搜索下拉：options 首项「全部门店」value="" 与原生 option value="" 等价；
-            hint 展示店号区分同名门店；stores 仅 100 条无游标，不传 onLoadMore/hasMore */}
-        <label className="admin-field"><span>门店</span><SearchSelect ariaLabel="门店" options={[{ value: "", label: "全部门店" }, ...stores.map((store) => ({ value: store.id, label: store.name, hint: store.businessNo }))]} value={filters.storeId} onChange={(next) => patch("storeId", next)} /></label>
+            hint 展示店号区分同名门店；stores 仅 100 条无游标，不传 onLoadMore/hasMore。
+            WP4-a：门店列表为空（加载中/失败/无授权门店）时禁用——原生 select 时代此处无此守护，
+            系新增（与提交记录/向导的 SearchSelect 禁用惯例对齐） */}
+        <label className="admin-field"><span>门店</span><SearchSelect ariaLabel="门店" disabled={stores.length === 0} options={[{ value: "", label: "全部门店" }, ...stores.map((store) => ({ value: store.id, label: store.name, hint: store.businessNo }))]} value={filters.storeId} onChange={(next) => patch("storeId", next)} /></label>
       </div>
       <div className="filter-actions">
         <button className="admin-primary" disabled={querying} onClick={() => query()}><Funnel size={15} /> 查询</button>
