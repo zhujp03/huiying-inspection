@@ -1,0 +1,31 @@
+/* 数据看板（Dashboard.jsx）专有样式：只承载本页新增结构的样式，
+   全局/既有样式仍在 styles.css；颜色、字号、间距一律引用语义 token，不写裸值。 */
+
+/* 「区域」未选城市禁用时的 12px 灰字提示（仅 disabled 时由 JSX 渲染） */
+.field-disabled-hint {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--color-fg-muted);
+}
+
+/* 「导出记录」次要文字链接：视觉弱于按钮，hover 提示可点 */
+.text-link {
+  display: inline-flex;
+  align-items: center;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--color-fg-secondary);
+  font-size: 13px;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color var(--dur-fast) ease;
+}
+.text-link:hover {
+  color: var(--color-primary);
+  text-decoration: underline;
+}
+.text-link:active {
+  color: var(--color-primary-hover);
+}

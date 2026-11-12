@@ -4,6 +4,10 @@ import { DownloadSimple, Funnel } from "@phosphor-icons/react";
 import { ADMIN_LIST_SCHEMAS, API, DashboardStatsSchema, ExportRowSchema, RegionRowSchema, listSchema } from "../../../../packages/contracts/index.js";
 import { request } from "../api/client.js";
 import { PageHeader } from "../components/BusinessUI.jsx";
+import SearchSelect from "../components/SearchSelect.jsx";
+import { navigate } from "../router.jsx";
+import { adminPaths } from "../routes.js";
+import "../styles/dashboard.css";
 
 // 数据看板：点查询模式（筛选后点「查询」再渲染），与 Submissions 的 query()/reset() 同一交互模式。
 const REPORTS = [
@@ -162,7 +166,9 @@ export function Dashboard({ setToast }) {
       {exportState.downloadUrl && <a className="admin-secondary download-link" href={exportState.downloadUrl} target="_blank" rel="noopener">查看下载</a>}
       {/* 轮询超时后任务可能已完成：提供手动复查入口，复用 recheckExport 查询任务状态 */}
       {exportState.jobId && !exportState.pending && !exportState.downloadUrl && <button className="admin-secondary" onClick={recheckExport}>刷新导出状态</button>}
-      <button className="admin-primary" disabled={exportState.pending || !result} onClick={exportStats}><DownloadSimple size={16} /> 导出 Excel{exportState.status ? `（${exportState.status}）` : ""}</button>
+      <button className="admin-secondary" disabled={exportState.pending || !result} onClick={exportStats}><DownloadSimple size={16} /> 导出 Excel{exportState.status ? `（${exportState.status}）` : ""}</button>
+      {/* 导出记录列表入口：走客户端路由（带导航守卫），href 保留原生链接语义 */}
+      <a className="text-link" href={adminPaths.page("exports")} onClick={(event) => { event.preventDefault(); navigate(adminPaths.page("exports")); }}>导出记录</a>
     </div>
   } />
     <section className="panel compact-panel dashboard-filters">
@@ -171,8 +177,10 @@ export function Dashboard({ setToast }) {
         <label className="admin-field"><span>结束日期</span><input type="date" value={filters.to} onChange={(event) => patch("to", event.target.value)} /></label>
         <label className="admin-field"><span>品牌</span><select value={filters.brandId} onChange={(event) => patch("brandId", event.target.value)}><option value="">全部品牌</option>{brands.map((brand) => <option key={brand.id} value={brand.id}>{brand.name}</option>)}</select></label>
         <label className="admin-field"><span>门店城市</span><select value={filters.cityRegionId} onChange={(event) => { patch("cityRegionId", event.target.value); patch("regionId", ""); }}><option value="">全部城市</option>{cities.map((region) => <option key={region.id} value={region.id}>{region.name}</option>)}</select></label>
-        <label className="admin-field"><span>区域</span><select value={filters.regionId} disabled={!filters.cityRegionId} onChange={(event) => patch("regionId", event.target.value)}><option value="">全部区域</option>{districts.map((region) => <option key={region.id} value={region.id}>{region.name}</option>)}</select></label>
-        <label className="admin-field"><span>门店</span><select value={filters.storeId} onChange={(event) => patch("storeId", event.target.value)}><option value="">全部门店</option>{stores.map((store) => <option key={store.id} value={store.id}>{store.name}</option>)}</select></label>
+        <label className="admin-field"><span>区域</span><select value={filters.regionId} disabled={!filters.cityRegionId} title={filters.cityRegionId ? undefined : "请先选择门店城市"} onChange={(event) => patch("regionId", event.target.value)}><option value="">全部区域</option>{districts.map((region) => <option key={region.id} value={region.id}>{region.name}</option>)}</select>{!filters.cityRegionId && <small className="field-disabled-hint">请先选择城市</small>}</label>
+        {/* 门店可搜索下拉：options 首项「全部门店」value="" 与原生 option value="" 等价；
+            hint 展示店号区分同名门店；stores 仅 100 条无游标，不传 onLoadMore/hasMore */}
+        <label className="admin-field"><span>门店</span><SearchSelect ariaLabel="门店" options={[{ value: "", label: "全部门店" }, ...stores.map((store) => ({ value: store.id, label: store.name, hint: store.businessNo }))]} value={filters.storeId} onChange={(next) => patch("storeId", next)} /></label>
       </div>
       <div className="filter-actions">
         <button className="admin-primary" disabled={querying} onClick={() => query()}><Funnel size={15} /> 查询</button>
