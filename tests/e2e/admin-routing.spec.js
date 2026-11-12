@@ -230,7 +230,7 @@ test("不存在/已删除的 ID 给出可恢复的业务提示", async ({ page }
 test("浏览器返回/前进在列表与详情之间正确恢复", async ({ page }) => {
   await login(page);
   await page.goto("/admin/campaigns");
-  await page.getByRole("button", { name: "查看指派" }).click();
+  await page.getByRole("row", { name: /夏季门店服务品质暗访/ }).click(); // WP3-B：草稿行主操作为「发布」，进详情改点任务行（row-link onClick 同原「查看指派」）
   await expect(page).toHaveURL(/\/admin\/campaigns\/campaign-one$/);
   await expect(page.getByText("探店员指派表")).toBeVisible();
   await page.goBack();
@@ -308,7 +308,9 @@ test("向导从任务详情进入时 URL 携带指派步且返回任务详情", 
 test("列表编辑进入的向导以 from=list 返回任务列表", async ({ page }) => {
   await login(page);
   await page.goto("/admin/campaigns");
-  await page.getByRole("button", { name: "编辑", exact: true }).click();
+  // WP3-B：「编辑」收进行内「更多」菜单，先展开菜单再点菜单项
+  await page.getByRole("row", { name: /夏季门店服务品质暗访/ }).getByRole("button", { name: "更多" }).click();
+  await page.getByRole("menuitem", { name: "编辑" }).click();
   await expect(page).toHaveURL(/\/admin\/campaigns\/campaign-one\/edit\?from=list$/);
   await expect(page.getByRole("button", { name: "返回任务列表" })).toBeVisible();
   await page.getByRole("button", { name: "返回任务列表" }).click();
@@ -501,7 +503,7 @@ test("表单弹窗保存失败保持弹窗、内容与保护", async ({ page }) 
 test("延期弹窗失败保持可编辑且参与离开保护", async ({ page }) => {
   await login(page);
   await page.getByRole("button", { name: "探店任务" }).click();
-  await page.getByRole("button", { name: "查看指派" }).click(); // 站内导航，Back 为同文档 popstate
+  await page.getByRole("row", { name: /夏季门店服务品质暗访/ }).click(); // WP3-B：草稿行主操作为「发布」，进详情改点任务行（row-link onClick 同原「查看指派」）；站内导航，Back 为同文档 popstate
   await page.getByRole("row", { name: /压测探员 101 号/ }).getByRole("button", { name: "延期", exact: true }).click();
   await expect(page.getByText("延期这条指派？")).toBeVisible();
   await page.getByLabel("延期原因").fill("雨天顺延");
@@ -863,7 +865,7 @@ test("创建后直达另一任务编辑再返回：各按 URL 拉取正确实体
   await expect(page.getByRole("heading", { name: "编辑探店任务" })).toBeVisible();
   // 站内直达另一任务的编辑器（向导组件跨分支复用，必须按 URL 重新拉取对应实体）
   await page.getByRole("button", { name: "探店任务" }).click(); // 已保存向导为干净态，直接返回列表
-  await page.getByRole("button", { name: "查看指派" }).click();
+  await page.getByRole("row", { name: /夏季门店服务品质暗访/ }).click(); // WP3-B：草稿行主操作为「发布」，进详情改点任务行（row-link onClick 同原「查看指派」）
   await page.getByRole("button", { name: "添加探店员" }).click();
   await expect(page).toHaveURL(/campaign-one\/edit\?step=2$/);
   await expect(page.locator(".wizard-row").first()).toContainText("周雨晴"); // campaign-one 的指派

@@ -51,4 +51,42 @@ select（组件替换后 selectOption 报 "Element is not a <select> element"，
   在默认端口单独跑该用例通过（已实测 1 passed）。此硬编码先于本 WP 存在，且不属于
   「第 1 步店名机械适配」范围，故不改；如需支持任意端口，应把断言改为 `baseURL` 拼接。
 
+---
+
+# e2e 改动登记（WP3-B：探店任务列表操作收拢）
+
+基线：commit fed32ce（WP3-A 合入后）。规则：断言一个不删、不放宽；每处改动附理由。
+改动文件：`tests/e2e/admin.spec.js`、`tests/e2e/admin-recovery.spec.js`、`tests/e2e/admin-routing.spec.js`。
+`admin-campaign-ordering.spec.js` 无需改动（只断言文本/窗口列/.pager，不点行内按钮；td 结构保留）。
+
+组件前提：任务列表每行改为主操作 + 「更多」菜单（spec-WP3-B）。**fixture 里 campaign-one
+「夏季门店服务品质暗访」是 draft**（contract-server.mjs:208），草稿行主操作为「发布」，
+原平铺的「查看指派」按钮在草稿行不再渲染（进详情走 `tr.row-link` 行点击，行为同为
+`onOpen(row)`）；「编辑/删除/整体取消」「清理测试数据」收进行内 MoreMenu，role 从 button
+变为 menuitem 且仅菜单展开时在 DOM。由此产生两类机械适配：
+
+- A 类（原「查看指派」直点 → 行点击）：草稿行特有，导航语义等价（同一 `onOpen(row)`），
+  后续 URL/页面断言全部原样未动。
+- B 类（菜单项直点 → 先点行内「更多」再点 menuitem）：按任务指令标准改法
+  （row 内 `getByRole("button", { name: "更多" })` → click → `getByRole("menuitem", …)` → click）。
+
+| # | 文件:改后行号 | 用例 | 类别 | 改法 | 理由 |
+|---|---|---|---|---|---|
+| 1 | admin.spec.js:96 | 探店任务指派、题库五十题、空导出和审计页面 | A | `查看指派`按钮点击 → `row /夏季门店服务品质暗访/ .click()` | campaign-one 为草稿行，按钮已不渲染；行点击同 onOpen 进详情，后续断言原样 |
+| 2 | admin.spec.js:236 | 任务指派完整保存问卷、时间、预算和菜品 | A | 同 #1 | 同 #1 |
+| 3 | admin.spec.js:495 | 向导指派步通过加载更多与检索选中第 100 名以外的探员 | A | 同 #1 | 同 #1 |
+| 4 | admin.spec.js:539 | openExtendDialog helper（延期弹窗两用例共用） | A | 同 #1 | 同 #1；helper 一处改动覆盖两个延期用例 |
+| 5 | admin-recovery.spec.js:295-297 | 清理预览遇到会话过期：重登后手动重试预览成功，且不自动清理 | B | 行内「清理测试数据」按钮点击 → 行内`更多`→ `menuitem 清理测试数据` | 清理入口收进菜单（超管+已取消行才有此项）；弹窗断言原样 |
+| 6 | admin-recovery.spec.js:520 | 指派复合保存断点续跑：第一段成功后第二段 401，重登重试只补菜品步骤 | A | 同 #1 | 同 #1 |
+| 7 | admin-recovery.spec.js:661 | 指派分段保存：第二段再次失败仍提示未保存，重试补跑且不重复第一段 | A | 同 #1 | 同 #1 |
+| 8 | admin-recovery.spec.js:709-715 | 测试任务清理：非超管无入口；预览计数、逐字名称确认、清理后列表移除 | B | super 段：`getByRole("button", { name: "清理测试数据" })` count=1 断言与点击 → 先展开行内`更多`，`expect(menuitem 清理测试数据).toHaveCount(1)` 后点击 | 清理入口现为 menuitem（闭合时不在 DOM、role 非 button）；断言强度等同（存在性 count=1 → 展开后 menuitem count=1）；ops 段 count=0 断言（:706）原样保留仍成立（ops 无菜单项亦无触发器） |
+| 9 | admin-routing.spec.js:233 | 浏览器返回/前进在列表与详情之间正确恢复 | A | 同 #1 | 同 #1；URL/历史断言原样 |
+| 10 | admin-routing.spec.js:310-312 | 列表编辑进入的向导以 from=list 返回任务列表 | B | `getByRole("button", { name: "编辑", exact: true })` → 行内`更多`→ `menuitem 编辑` | 「编辑」收进草稿行菜单；目标 URL `?from=list` 断言原样 |
+| 11 | admin-routing.spec.js:505 | 延期弹窗失败保持可编辑且参与离开保护 | A | 同 #1（行尾注释保留原「站内导航，Back 为同文档 popstate」说明） | 同 #1 |
+| 12 | admin-routing.spec.js:867 | 创建后直达另一任务编辑再返回：各按 URL 拉取正确实体 | A | 同 #1 | 同 #1 |
+
+未受影响（确认无需改）：admin.spec.js:390/:400（门店/用户列表删除，非任务行）、:484（门店加载更多用例的删除）、详情页指派表 RowMenu 的全部`更多`点击（:99、routing:391、recovery:521/:662 等）、任务详情页/向导/弹窗内所有按钮、admin-campaign-ordering.spec.js 全部断言。主操作「发布」「查看指派」直点语义不变（非草稿行的查看指派仍为直点按钮；本套件无用例点行内「发布」与「整体取消」，故无 B 类适配对象）。
+
+expect 计数（改后实测 `grep -c "expect("`）：admin 199（基线 199）、admin-recovery 151（基线 151）、admin-routing 296（基线 296）、admin-campaign-ordering 12（基线 12）——全部持平不降；test 数 36/24/62/1 不减（主控更正：原文误写 26/63，Reviewer 复核实测 24/62，与基线一致）。
+
 

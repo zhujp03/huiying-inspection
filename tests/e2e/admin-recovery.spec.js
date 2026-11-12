@@ -292,7 +292,9 @@ test.describe("admin 会话过期与编辑器恢复", () => {
     await setFixtureScenario(request, { showCleanupCampaign: 1, cleanupPreviewUnauthorized: 2, expireOnMe: 2 }); // 双发预览（首个被 abort 但服务端已计数）+ 身份核对探测同样被拒
     await login(page, "super");
     await page.getByRole("button", { name: "探店任务" }).click();
-    await page.getByRole("row", { name: /已取消的测试任务/ }).getByRole("button", { name: "清理测试数据" }).click();
+    // WP3-B：清理入口收进行内「更多」菜单（超管 + 已取消行才有此项）
+    await page.getByRole("row", { name: /已取消的测试任务/ }).getByRole("button", { name: "更多" }).click();
+    await page.getByRole("menuitem", { name: "清理测试数据" }).click();
     // 预览 401：切登录遮罩，弹窗保持打开
     await expect(page.getByRole("heading", { name: "登录已过期，请重新登录" })).toBeVisible();
     await page.getByLabel("管理员账号").fill("super");
@@ -515,7 +517,7 @@ test.describe("admin 会话过期与编辑器恢复", () => {
     await login(page);
     await page.request.post(fixtureControl, { data: { dishRequirementsUnauthorized: 1, expireOnMe: 1 } }); // 401 建模真实失效
     await page.getByRole("button", { name: "探店任务" }).click();
-    await page.getByRole("row", { name: /夏季门店服务品质暗访/ }).getByRole("button", { name: "查看指派" }).click();
+    await page.getByRole("row", { name: /夏季门店服务品质暗访/ }).click(); // WP3-B：草稿行主操作为「发布」，进详情改点任务行（row-link onClick 同原「查看指派」）
     await page.getByRole("row", { name: /周雨晴/ }).getByRole("button", { name: "更多" }).click();
     await page.getByRole("menuitem", { name: "编辑要求" }).click();
     await expect(page.getByRole("heading", { name: "编辑指派" })).toBeVisible();
@@ -656,7 +658,7 @@ test.describe("admin 会话过期与编辑器恢复", () => {
     await login(page);
     await page.request.post(fixtureControl, { data: { dishRequirementsUnauthorized: 2 } }); // 菜品步骤连续两次 401（cookie 有效 → stale 就地报错）
     await page.getByRole("button", { name: "探店任务" }).click();
-    await page.getByRole("row", { name: /夏季门店服务品质暗访/ }).getByRole("button", { name: "查看指派" }).click();
+    await page.getByRole("row", { name: /夏季门店服务品质暗访/ }).click(); // WP3-B：草稿行主操作为「发布」，进详情改点任务行（row-link onClick 同原「查看指派」）
     await page.getByRole("row", { name: /周雨晴/ }).getByRole("button", { name: "更多" }).click();
     await page.getByRole("menuitem", { name: "编辑要求" }).click();
     await expect(page.getByRole("heading", { name: "编辑指派" })).toBeVisible();
@@ -708,8 +710,10 @@ test.describe("admin 会话过期与编辑器恢复", () => {
     await page.getByRole("button", { name: "探店任务" }).click();
     const row = page.getByRole("row", { name: /已取消的测试任务/ });
     await expect(row).toBeVisible();
-    await expect(page.getByRole("button", { name: "清理测试数据" })).toHaveCount(1);
-    await row.getByRole("button", { name: "清理测试数据" }).click();
+    // WP3-B：清理入口收进行内「更多」菜单；存在性断言改为展开菜单后断言菜单项（强度等同原按钮 count=1）
+    await row.getByRole("button", { name: "更多" }).click();
+    await expect(page.getByRole("menuitem", { name: "清理测试数据" })).toHaveCount(1);
+    await page.getByRole("menuitem", { name: "清理测试数据" }).click();
     await expect(page.getByText("清理这个测试任务的数据？")).toBeVisible();
     await expect(page.locator(".cleanup-count-list")).toContainText("指派");
     await expect(page.locator(".cleanup-count-list")).toContainText("消费小票");

@@ -93,7 +93,7 @@ test("探店任务指派、题库五十题、空导出和审计页面", async ({
   // 操作审计仅 super_admin/auditor 可见（普通管理员已无 audit:read），本用例改用超管登录
   await login(page, "super");
   await page.getByRole("button", { name: "探店任务" }).click();
-  await page.getByRole("button", { name: "查看指派" }).click();
+  await page.getByRole("row", { name: /夏季门店服务品质暗访/ }).click(); // WP3-B：草稿行主操作为「发布」，进详情改点任务行（row-link onClick 同原「查看指派」）
   await expect(page.getByText("探店员指派表")).toBeVisible();
   await expect(page.getByRole("cell", { name: "周雨晴" })).toBeVisible();
   await page.getByRole("row", { name: /周雨晴/ }).getByRole("button", { name: "更多" }).click();
@@ -233,7 +233,7 @@ test("任务指派完整保存问卷、时间、预算和菜品", async ({ page 
   page.on("request", (request) => { if (request.method() === "POST" && request.url().endsWith("/api/admin/campaigns/campaign-one/assignments")) savedAssignment = request.postDataJSON(); });
   await login(page);
   await page.getByRole("button", { name: "探店任务" }).click();
-  await page.getByRole("button", { name: "查看指派" }).click();
+  await page.getByRole("row", { name: /夏季门店服务品质暗访/ }).click(); // WP3-B：草稿行主操作为「发布」，进详情改点任务行（row-link onClick 同原「查看指派」）
   // 详情页「添加探店员」直达向导指派步；向导内再添加一位探店员
   await page.getByRole("button", { name: "添加探店员" }).click();
   await page.locator(".wizard-row").first().waitFor();
@@ -492,7 +492,7 @@ test("向导指派步通过加载更多与检索选中第 100 名以外的探员
   page.on("request", (request) => { if (request.method() === "POST" && request.url().endsWith("/api/admin/campaigns/campaign-one/assignments")) savedAssignment = request.postDataJSON(); });
   await login(page);
   await page.getByRole("button", { name: "探店任务" }).click();
-  await page.getByRole("button", { name: "查看指派" }).click();
+  await page.getByRole("row", { name: /夏季门店服务品质暗访/ }).click(); // WP3-B：草稿行主操作为「发布」，进详情改点任务行（row-link onClick 同原「查看指派」）
   // 详情页「添加探店员」直达向导指派步
   await page.getByRole("button", { name: "添加探店员" }).click();
   await page.locator(".wizard-row").first().waitFor();
@@ -536,7 +536,7 @@ test("门店品牌筛选切换后游标重置并从首页重新查询", async ({
 async function openExtendDialog(page) {
   await login(page);
   await page.getByRole("button", { name: "探店任务" }).click();
-  await page.getByRole("button", { name: "查看指派" }).click();
+  await page.getByRole("row", { name: /夏季门店服务品质暗访/ }).click(); // WP3-B：草稿行主操作为「发布」，进详情改点任务行（row-link onClick 同原「查看指派」）
   await expect(page.getByText("探店员指派表")).toBeVisible();
   await page.getByRole("row", { name: /压测探员 101 号/ }).getByRole("button", { name: "延期", exact: true }).click();
   await expect(page.getByText("延期这条指派？")).toBeVisible();

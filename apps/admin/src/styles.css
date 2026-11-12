@@ -1159,6 +1159,12 @@ button:active { transform: translateY(1px); }
 .more-menu__trigger:disabled:hover { background: transparent; }
 .more-menu__list { position: absolute; top: calc(100% + 4px); right: 0; z-index: var(--z-popover); display: grid; min-width: var(--menu-min-w); padding: var(--space-1); border: 1px solid var(--color-border); border-radius: var(--radius-md); background: var(--color-surface-raised); box-shadow: var(--shadow-pop); transform-origin: top right; transition: opacity var(--dur-pop) var(--ease-pop), transform var(--dur-pop) var(--ease-pop); }
 .more-menu__list--start { right: auto; left: 0; transform-origin: top left; }
+/* WP3-B 返工：菜单 portal 到 body 的 fixed 变体——抵消基类 absolute/top/right，
+   坐标（left/top/bottom）与 transform-origin 全部由 MoreMenu 内联注入
+   （打开时按触发器 rect 计算：下方 6px 间距、空间不足向上翻转、左右 clamp 8px）。
+   width:max-content 让菜单宽度与展开位置无关（fixed 收缩适配会随 left 处可用宽度
+   换行导致测量/定位振荡），保证 JS 实测尺寸稳定。 */
+.more-menu__list--fixed { position: fixed; top: auto; right: auto; bottom: auto; width: max-content; max-width: calc(100vw - 16px); }
 .more-menu__item { min-height: var(--menu-item-h); width: 100%; display: flex; align-items: center; gap: var(--space-2); padding: 0 10px; border: 0; background: transparent; text-align: left; font-size: 13.5px; color: var(--color-fg-secondary); cursor: pointer; border-radius: var(--radius-sm); transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease; }
 .more-menu__item:hover, .more-menu__item:focus-visible { background: var(--color-bg); color: var(--color-fg); outline: none; }
 .more-menu__item:active { background: var(--color-surface-muted); }
@@ -1221,3 +1227,16 @@ button:active { transform: translateY(1px); }
 .metric-group-title { margin: 0 0 var(--space-2); color: var(--color-fg-secondary); font-size: 13px; font-weight: 600; }
 .metric-card--secondary { background: var(--color-bg); }
 .metric-card--secondary > strong { font-size: 22px; font-weight: 600; }
+
+/* ============ WP3-B 探店任务列表：MoreMenu 说明文字（只追加） ============
+   MoreMenu 可选 note prop 的样式：菜单项列表上方的非交互小字块（role="presentation"），
+   用于区分「删除」（硬删记录+审计）与「整体取消」（软取消留痕）。12px slate-500
+   （var(--color-fg-muted)），padding 与菜单项一致（0 10px）。 */
+.more-menu-note { padding: 0 10px; font-size: 12px; line-height: 1.5; color: var(--color-fg-muted); }
+/* WP3-B 追加：.table-actions 内的 MoreMenu 危险项保红 ——
+   .table-actions button (0,1,1) 会压过 .more-menu__item--danger (0,1,0)，
+   提高限定符到 (0,2,0) 恢复 spec 验收 #6（危险项红色；含 hover/focus 与图标）。 */
+.table-actions .more-menu__item--danger { color: var(--color-danger); }
+.table-actions .more-menu__item--danger .more-menu__icon { color: var(--color-danger); }
+.table-actions .more-menu__item--danger:hover, .table-actions .more-menu__item--danger:focus-visible { color: var(--color-danger-hover); background: var(--color-danger-soft); }
+.table-actions .more-menu__item--danger:hover .more-menu__icon, .table-actions .more-menu__item--danger:focus-visible .more-menu__icon { color: var(--color-danger-hover); }
