@@ -1262,3 +1262,27 @@ button:active { transform: translateY(1px); }
 .table-actions .more-menu__item--danger.more-menu__item--disabled .more-menu__icon,
 .table-actions .more-menu__item--danger.more-menu__item--disabled:hover .more-menu__icon,
 .table-actions .more-menu__item--danger.more-menu__item--disabled:focus-visible .more-menu__icon { color: var(--color-fg-disabled); }
+
+/* ============ WP3-F 提交详情（只追加） ============
+   1) 「完整题目」视图切换分段控件（panel-heading 右侧）：只看不得分（N）/ 全部题目（M），
+      原生 button + aria-pressed（role=group），键盘天然可达；激活态白底主色。
+   2) 「小票原图归档」行卡片 .receipt-archive-row：替代原裸 div.table-actions——
+      白底（panel 内）、边框/圆角/内边距定形，两端对齐（左「第 N 张小票」+状态、右「恢复原图」），
+      窄屏 flex-wrap 防溢出。 */
+.question-view-toggle { flex: 0 0 auto; display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--color-border); border-radius: var(--radius-sm); background: var(--color-surface-muted); }
+.question-view-toggle button { padding: 4px 12px; border: 0; border-radius: calc(var(--radius-sm) - 2px); background: transparent; color: var(--color-fg-secondary); font-size: 12px; font-weight: 500; white-space: nowrap; cursor: pointer; transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease; }
+.question-view-toggle button:hover { color: var(--color-fg); }
+.question-view-toggle button.is-active { background: var(--color-surface); color: var(--color-primary); font-weight: 600; }
+.receipt-archive-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2) var(--space-3); padding: 10px 14px; border: 1px solid var(--color-border); border-radius: var(--radius-md); background: var(--color-surface); }
+.receipt-archive-row + .receipt-archive-row { margin-top: var(--space-2); }
+.receipt-archive-info { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; }
+@media (max-width: 640px) {
+  .questions-panel .panel-heading { flex-wrap: wrap; row-gap: var(--space-2); }
+  .questions-panel .question-view-toggle { width: 100%; }
+  .questions-panel .question-view-toggle button { flex: 1; }
+  /* 提交筛选网格 ≤640px 轨道改 minmax(0,1fr)：原 1fr 轨道按 auto 取 min-content，
+     被「提交时间」双 datetime 输入固有宽（合计 ≈453px）撑破出横向滚动——
+     该溢出在改动前即存在（原第二行 filter-grid 仅含同一字段），此处追加规则达成
+     spec 验收「三尺寸无横向滚动」，不影响 ≥641px 断点。 */
+  .submission-filters .filter-grid { grid-template-columns: minmax(0, 1fr); }
+}

@@ -40,6 +40,9 @@ test("管理员登录、角色菜单和主要业务数据", async ({ page }) => 
   await page.getByRole("button", { name: "提交记录" }).click();
   await page.getByRole("button", { name: "查看详情" }).click();
   await expect(page.getByText("完整题目")).toBeVisible();
+  // WP3-F：完整题目默认「只看不得分」（fixture submission-one 不得分 3 题）；先断默认视图，再切「全部题目」保留原 50 题断言
+  await expect(page.locator(".submission-question-list article")).toHaveCount(3);
+  await page.getByRole("button", { name: /全部题目/ }).click();
   await expect(page.locator(".submission-question-list article")).toHaveCount(50);
   const visibleText = await page.locator("body").innerText();
   expect(visibleText).not.toMatch(/\/api\/|HTTP\s*\d|assignment_id|attempt_id|storage key|stack trace|submit token|revision/i);
@@ -292,6 +295,8 @@ test("提交筛选、分类得分、菜品和审计详情", async ({ page }, tes
   await login(page);
   await page.getByRole("button", { name: "提交记录" }).click();
   await page.getByLabel("门店筛选").selectOption("静安嘉里中心店");
+  // WP3-F：区域筛选挪进「更多筛选」（默认收起、未渲染），先展开再选
+  await page.getByRole("button", { name: /更多筛选/ }).click();
   await page.getByLabel("区域筛选").selectOption("静安区");
   await page.getByRole("button", { name: "应用筛选" }).click();
   await expect(page.getByRole("button", { name: "应用筛选" })).toBeVisible();
@@ -310,6 +315,9 @@ test("提交筛选、分类得分、菜品和审计详情", async ({ page }, tes
   await expect(page.getByText("人工新增菜品").first()).toBeVisible();
   await expect(page.getByText("价格已人工核对")).toBeVisible();
   await expect(page.getByText("提交审计记录")).toBeVisible();
+  // WP3-F：详情默认「只看不得分（3）」；切「全部题目」后原 50 题断言保持不变
+  await expect(page.locator(".submission-question-list article")).toHaveCount(3);
+  await page.getByRole("button", { name: /全部题目/ }).click();
   await expect(page.locator(".submission-question-list article")).toHaveCount(50);
   // 售罄菜品按真实快照渲染：状态「已售罄」、未评价菜品不冒充满意
   await expect(page.locator(".dish-result-list article", { hasText: "桂花糖藕" })).toContainText("已售罄");

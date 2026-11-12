@@ -123,3 +123,38 @@ spec「等价能力验证」以新增断言覆盖。
 expect 计数（改后实测 `grep -c "expect("`）：admin 204（基线 199，+5 全部来自 N1）、
 admin-recovery 151（基线 151）、admin-routing 296（基线 296）、admin-campaign-ordering 12
 （基线 12）——只增不减；test 数：admin 36（不减），其余不变。
+
+# e2e 改动登记（WP3-F：问卷题库面板换序 + 提交筛选重组/探店员 SearchSelect + 提交详情题目切换与归档卡片）
+
+基线：commit 1fd617a（WP3-E 合入后）。规则：断言一个不删、不放宽；每处改动附理由。
+改动文件：仅 `tests/e2e/admin.spec.js`。全量首跑核对：`admin-recovery.spec.js`（24 用例）、
+`admin-routing.spec.js`（62 用例）、`admin-campaign-ordering.spec.js`（1 用例）均无探店员筛选、
+区域/问卷状态筛选、`.submission-question-list` 计数、「小票原图归档」「更多筛选」挂点——确认无需改
+（routing 仅 `门店筛选 selectOption` + `toHaveValue`，门店仍在第一行且保持原生 select，原样通过）。
+
+组件前提：
+1) 提交筛选第一行改「品牌/门店/探店员/提交时间」，区域、问卷状态挪入「更多筛选」（showAdvanced
+   默认收起且条件渲染——收起时该区不渲染，getByLabel 直接超时，必须先点开「更多筛选」）。
+2) 探店员筛选原生 select → SearchSelect（本套件无用例定位「探店员筛选」，无需适配；aria-label
+   原文保留，将来用 getByLabel("探店员筛选") 仍可达）。
+3) 提交详情「完整题目」默认「只看不得分（N）」（fixture submission-one 50 题中 answer!=="scored"
+   共 3 题：index 0/17/34），故 `.submission-question-list article` 默认计数 50→3，两处 count(50)
+   断言需先切「全部题目」再保留；区域/门店筛选 label 仍在 DOM，getByLabel 不依赖网格位置。
+4) 「小票原图归档」行卡片化纯 class/结构包装（文案与按钮逻辑一字未动），无用例挂点。
+
+| # | 位置（改后行号） | 用例 | 类别 | 改法 | 理由 |
+|---|---|---|---|---|---|
+| 1 | admin.spec.js:297-300（提交筛选、分类得分、菜品和审计详情） | 同名用例 | A（加展开步骤） | `区域筛选 selectOption` 前新增 `page.getByRole("button", { name: /更多筛选/ }).click()` | 区域挪进「更多筛选」，默认收起时未渲染；只加展开步骤，selectOption 与其后「应用筛选」「共 N 条」「周雨晴」断言一字未动（门店筛选仍在第一行原生 select，未动） |
+| 2 | admin.spec.js:317-321（同上用例详情段） | 同上 | A（加切换步骤）+ N（新增断言） | `.submission-question-list article` count(50) 前新增：count(3) 默认视图断言 + 点 `getByRole("button", { name: /全部题目/ })` | 新默认「只看不得分（3）」下 article=3；先断默认视图（N 类新增），再切「全部题目」让原 count(50) 断言原样保留（50=questions.length，强度不降） |
+| 3 | admin.spec.js:42-46（管理员登录、角色菜单和主要业务数据） | 同名用例 | A（加切换步骤）+ N（新增断言） | 同 #2：count(3) 默认视图断言 + 点「全部题目」后保留原 count(50) | 同 #2；其后 body 文本裸串正则断言与 consoleCollector.expectClean 原样未动 |
+
+未受影响（确认无需改）：「提交记录导出携带至多不得分数筛选」用例（:332 起，先点「更多筛选」再
+fill 最多不得分数——原步骤与本 WP 后的布局一致，原样通过）；探店任务/向导/题库全部用例（面板
+换序不改任何定位：`row 名 /夏季版|秋季草稿版/` + 按钮名定位，两 CollapsiblePanel 内容一字未动，
+评估分类仅加 defaultOpen={false} 收起——本套件无用例点分类面板内容）；admin-routing.spec.js
+「提交筛选在详情往返后保持」（门店筛选第一行不变）、「问卷版本深链接」（仅断「完整题目」可见，
+无计数断言）；admin-recovery.spec.js 无提交模块挂点。
+
+expect 计数（改后实测 `grep -c "expect("`）：admin 206（基线 204，+2 来自 #2/#3 各 +1 条默认视图
+count(3) 断言）、admin-recovery 151（基线 151）、admin-routing 296（基线 296）、
+admin-campaign-ordering 12（基线 12）——只增不减，断言零删零放宽。
