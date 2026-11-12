@@ -155,6 +155,7 @@ export default function SearchSelect({
                   key={option.value}
                   id={`${listboxId}-option-${index}`}
                   role="option"
+                  data-value={option.value}
                   aria-selected={option.value === value}
                   className={`search-select__option${index === activeIndex ? " is-active" : ""}${option.value === value ? " is-selected" : ""}`}
                   // mousedown 选中并阻止默认，保住输入框焦点（点击后输入框仍在，可继续过滤）

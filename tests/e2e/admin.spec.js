@@ -20,6 +20,13 @@ function wizardBusinessNoInput(page) {
   return page.getByLabel("店号（自动带出）");
 }
 
+// 店名下拉已由原生 select 换成 SearchSelect（combobox）：selectOption 不再适用，
+// 选择 = 点击触发器展开面板 → 在同名列子表内按 data-value（storeId）点击选项，同名门店仍可精确选中。
+async function pickWizardStore(page, storeId) {
+  await wizardStoreSelect(page, "店名").click();
+  await page.getByRole("listbox", { name: "店名" }).locator(`[data-value="${storeId}"]`).click();
+}
+
 test("管理员登录、角色菜单和主要业务数据", async ({ page }) => {
   const consoleCollector = attachBusinessConsoleCollector(page);
   await login(page);
@@ -119,8 +126,8 @@ test("父任务表单使用服务端门店并保存完整时间窗口", async ({
   await expect(page.getByRole("heading", { name: "新建探店任务" })).toBeVisible();
   await page.getByLabel("任务名称").fill("秋季暗访计划");
   await wizardStoreSelect(page, "品牌").selectOption("1a6fd7a0-1111-4111-8111-000000000001");
-  // 店名为主选择（值即 storeId）：选店即带出店号
-  await wizardStoreSelect(page, "店名").selectOption("store-one");
+  // 店名为主选择（值即 storeId）：选店即带出店号（改法：店名换 SearchSelect 后 selectOption → 展开面板按 data-value 点击）
+  await pickWizardStore(page, "store-one");
   await expect(wizardBusinessNoInput(page)).toHaveValue("JD-SH-001");
   await page.getByLabel("探店开始日期").fill("2026-07-20");
   await page.getByLabel("探店结束日期").fill("2026-07-20");
@@ -146,11 +153,20 @@ test("父任务表单门店级联：店名主选择、同名追加店号区域�
   await expect(wizardBusinessNoInput(page)).toBeDisabled();
   await wizardStoreSelect(page, "品牌").selectOption("1a6fd7a0-1111-4111-8111-000000000001");
   await expect(wizardStoreSelect(page, "店名")).toBeEnabled();
-  await expect(wizardStoreSelect(page, "店名")).toHaveValue("");
-  // 选项按店名优先（zh 拼音序）；同名「静安晶品店」两家追加「店号 · 区域」区分，并按店号自然序排列
-  const nameOptions = await wizardStoreSelect(page, "店名").locator("option").evaluateAll((options) => options.filter((option) => option.value).map((option) => option.textContent.trim()));
-  expect(nameOptions).toEqual(["静安大融城店", "静安嘉里中心店", "静安晶品店（JD-SH-003 · 静安区）", "静安晶品店（JD-SH-004 · 静安区）"]);
-  await wizardStoreSelect(page, "店名").selectOption("store-three");
+  // SearchSelect 闭合态是触发按钮（无 value 属性，Playwright 仅认 input/textarea/select）：改断言触发器文案为占位符，等价「未选中」
+  await expect(wizardStoreSelect(page, "店名")).toHaveText("请选择门店");
+  // 选项按店名优先（zh 拼音序）并在展开面板渲染（label + hint「店号 · 区域」，对全部选项展示）：先展开再读取；data-value 钉死选项与 storeId 对应，同名「静安晶品店」两家仍按店号自然序区分
+  await wizardStoreSelect(page, "店名").click();
+  const storeListbox = page.getByRole("listbox", { name: "店名" });
+  const nameOptions = await storeListbox.getByRole("option").evaluateAll((options) => options.map((option) => ({ value: option.getAttribute("data-value"), text: option.textContent.trim() })));
+  expect(nameOptions).toEqual([
+    { value: "store-three", text: "静安大融城店JD-SH-002 · 静安区" },
+    { value: "store-one", text: "静安嘉里中心店JD-SH-001 · 静安区" },
+    { value: "store-dup-one", text: "静安晶品店JD-SH-003 · 静安区" },
+    { value: "store-dup-two", text: "静安晶品店JD-SH-004 · 静安区" },
+  ]);
+  // 面板已展开：直接按 data-value 点击（等价 selectOption("store-three")）
+  await storeListbox.locator('[data-value="store-three"]').click();
   await expect(wizardBusinessNoInput(page)).toHaveValue("JD-SH-002");
   await page.getByLabel("任务名称").fill("级联暗访计划");
   await page.getByLabel("探店开始日期").fill("2026-07-21");
@@ -164,14 +180,15 @@ test("父任务表单门店级联：店名主选择、同名追加店号区域�
   await page.getByRole("button", { name: "上一步" }).click();
   // 组切换清空旧选择：店名与店号一并清空，避免残留其他品牌门店
   await wizardStoreSelect(page, "品牌").selectOption("__unbranded__");
-  await expect(wizardStoreSelect(page, "店名")).toHaveValue("");
+  // SearchSelect 闭合态无 value：清空态改断言触发器文案回落为占位符
+  await expect(wizardStoreSelect(page, "店名")).toHaveText("请选择门店");
   await expect(wizardBusinessNoInput(page)).toHaveValue("");
   // 未分品牌组直接按店名选择
-  await wizardStoreSelect(page, "店名").selectOption("store-two");
+  await pickWizardStore(page, "store-two");
   await expect(wizardBusinessNoInput(page)).toHaveValue("JD-SH-10");
   // 同名门店可精确选中其中一家（store-dup-two），店号随之带出
   await wizardStoreSelect(page, "品牌").selectOption("1a6fd7a0-1111-4111-8111-000000000001");
-  await wizardStoreSelect(page, "店名").selectOption("store-dup-two");
+  await pickWizardStore(page, "store-dup-two");
   await expect(wizardBusinessNoInput(page)).toHaveValue("JD-SH-004");
 });
 
@@ -181,12 +198,34 @@ test("编辑向导按已保存门店回填品牌与店名并自动带出店号",
   await page.goto("/admin/campaigns/campaign-one/edit?from=list");
   await expect(page.getByRole("heading", { name: "编辑探店任务" })).toBeVisible();
   await expect(wizardStoreSelect(page, "品牌")).toHaveValue("1a6fd7a0-1111-4111-8111-000000000001");
-  await expect(wizardStoreSelect(page, "店名")).toHaveValue("store-one");
+  // SearchSelect 闭合态显示选中项 label（store-one 的店名）而非 value：店名断言改为触发器文案，配合下一行店号 JD-SH-001 仍精确锁定 store-one
+  await expect(wizardStoreSelect(page, "店名")).toHaveText("静安嘉里中心店");
   await expect(wizardBusinessNoInput(page)).toHaveValue("JD-SH-001");
   // 换品牌清空旧选择：store-one 属建新园，切到未分品牌后店名/店号不再残留
   await wizardStoreSelect(page, "品牌").selectOption("__unbranded__");
-  await expect(wizardStoreSelect(page, "店名")).toHaveValue("");
+  await expect(wizardStoreSelect(page, "店名")).toHaveText("请选择门店");
   await expect(wizardBusinessNoInput(page)).toHaveValue("");
+});
+
+test("店名 SearchSelect 键盘操作：区域检索、方向键高亮、Enter 精确选中同名店并带出店号", async ({ page }) => {
+  await login(page);
+  await page.getByRole("button", { name: "探店任务" }).click();
+  await page.getByRole("button", { name: "新建探店任务" }).click();
+  await expect(page.getByRole("heading", { name: "新建探店任务" })).toBeVisible();
+  await wizardStoreSelect(page, "品牌").selectOption("1a6fd7a0-1111-4111-8111-000000000001");
+  const storeCombo = page.getByRole("combobox", { name: "店名" }); // 闭合态=触发按钮、展开态=过滤输入框，role 一致可全程复用
+  const storeOptions = page.getByRole("listbox", { name: "店名" }).getByRole("option");
+  // ArrowDown 打开面板；「静安区」只出现在 hint 不在任何 label/店号——命中建新园全部 4 家即证明 hint 检索保住原「按区域搜索」能力
+  await storeCombo.press("ArrowDown");
+  await storeCombo.fill("静安区");
+  await expect(storeOptions).toHaveCount(4);
+  // 输入「晶品」过滤出两家同名店，↓ 移动高亮到第二家，Enter 精确选中 store-dup-two，店号自动带出
+  await storeCombo.fill("晶品");
+  await expect(storeOptions).toHaveCount(2);
+  await storeCombo.press("ArrowDown");
+  await storeCombo.press("Enter");
+  await expect(wizardBusinessNoInput(page)).toHaveValue("JD-SH-004");
+  await expect(wizardStoreSelect(page, "店名")).toHaveText("静安晶品店");
 });
 
 test("任务指派完整保存问卷、时间、预算和菜品", async ({ page }, testInfo) => {

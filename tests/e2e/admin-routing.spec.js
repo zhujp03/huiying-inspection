@@ -988,5 +988,7 @@ test("在途的旧版本后台刷新不会覆盖新版本数据", async ({ page 
 
 async function wizardFillStore(page) {
   await page.getByLabel(new RegExp("^品牌")).selectOption("1a6fd7a0-1111-4111-8111-000000000001");
-  await page.getByLabel(new RegExp("^店名")).selectOption("store-one");
+  // 店名下拉已由原生 select 换成 SearchSelect（combobox，WP2-W）：selectOption → 展开面板后在同名列子表内按 data-value（storeId）点击
+  await page.getByLabel(new RegExp("^店名")).click();
+  await page.getByRole("listbox", { name: "店名" }).locator('[data-value="store-one"]').click();
 }

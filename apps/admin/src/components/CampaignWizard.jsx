@@ -5,7 +5,8 @@ import { API, AdminUserOptionSchema, AssignmentUpsertSchema, BrandRowSchema, Cam
 import { request } from "../api/client.js";
 import { useAdminAuth } from "../auth/AdminAuth.jsx";
 import { useNavigationGuard } from "../router.jsx";
-import { brandGroups, cascadeFromStore, duplicateStoreNames, storeNameOptionLabel, storeNameOptions } from "../utils/store-cascade.js";
+import { brandGroups, cascadeFromStore, storeNameOptions } from "../utils/store-cascade.js";
+import SearchSelect from "./SearchSelect.jsx";
 
 // 游标分页 schema 派生：zod 默认 strip 未知字段，需显式声明 nextCursor 才能读到「加载更多」游标
 // （不改 packages/contracts，在本文件内联派生）。cursor 是不透明定位串，用 z.string() 而非 z.uuid()。
@@ -77,7 +78,7 @@ export function CampaignWizard({ campaign, step: stepProp = 1, returnTo = "list"
   // 各数据源游标：null = 已到底（隐藏加载更多）；search 为选择器客户端检索关键字。
   const [cursors, setCursors] = useState({ stores: null, users: null, versions: null });
   const [loadingMore, setLoadingMore] = useState({ stores: false, users: false, versions: false });
-  const [search, setSearch] = useState({ stores: "", users: "", versions: "" });
+  const [search, setSearch] = useState({ users: "", versions: "" });
   const [loading, setLoading] = useState(true);
   const [campaignState, setCampaignState] = useState({ id: campaign?.id || null, revision: campaign?.revision ?? null });
   const [form, setForm] = useState({
@@ -151,22 +152,29 @@ export function CampaignWizard({ campaign, step: stepProp = 1, returnTo = "list"
   }, [campaign, options.stores, loading]);
 
   const patch = (field, value) => setForm((current) => ({ ...current, [field]: value }));
-  // 已加载原始选项 → 业务过滤（active/已启用/已发布）→ 检索过滤；级联与下拉一律从最终集合派生。
+  // 已加载原始选项 → 业务过滤（active/已启用/已发布）；第 1 步门店的检索并入店名 SearchSelect 内部过滤（不再单独设 search.stores），第 2 步探店员/问卷仍走本层检索过滤。
   const activeStores = useMemo(() => options.stores.filter((store) => store.active), [options.stores]);
   const activeUsers = useMemo(() => options.users.filter((user) => user.status === "approved_active"), [options.users]);
   const activeVersions = useMemo(() => options.versions.filter((version) => version.status === "published"), [options.versions]);
   const activeBrands = useMemo(() => options.brands.filter((brand) => brand.active), [options.brands]);
-  const searchedStores = useMemo(() => activeStores.filter((store) => matchOption(search.stores, store.name, store.businessNo, store.regionName)), [activeStores, search.stores]);
   const searchedUsers = useMemo(() => activeUsers.filter((user) => matchOption(search.users, user.displayName)), [activeUsers, search.users]);
   const searchedVersions = useMemo(() => activeVersions.filter((version) => matchOption(search.versions, version.name, version.versionLabel)), [activeVersions, search.versions]);
   // 检索过滤后仍保证「当前已选值」的下拉选项在场，避免已选值显示丢失。
   const withSelected = (list, all, selectedId) => (!selectedId || list.some((item) => item.id === selectedId) ? list : [all.find((item) => item.id === selectedId), ...list].filter(Boolean));
   // 第 1 步门店级联（品牌 → 店名）的派生选项：店名为主选择（选项值即 storeId），店号只读自动带出；
-  // 同名门店在选项文案追加「店号 · 区域」区分（选项从检索后的累积门店集派生）。
+  // 品牌与店名选项均改从已加载门店集（activeStores）派生——检索词只存在于店名 SearchSelect 内部，品牌下拉不再随之缩窄。
   const resolvedBrandId = brandValue === UNBRANDED ? null : brandValue;
-  const brandOptions = brandGroups(searchedStores, activeBrands);
-  const nameOptions = storeNameOptions(searchedStores, resolvedBrandId);
-  const nameDuplicates = duplicateStoreNames(searchedStores, resolvedBrandId);
+  const brandOptions = brandGroups(activeStores, activeBrands);
+  const nameOptions = storeNameOptions(activeStores, resolvedBrandId);
+  // 店名 SearchSelect 的选项：label=店名、hint=「店号 · 区域」（同名区分，且 hint 参与三字段检索保住按区域搜店）。
+  // 当前已选项必须始终在场（withSelected 从已加载集兜底）；门店在已加载列表之外（编辑回填反查未命中）时
+  // 以 campaign?.storeName 兜底为合成选项，闭合态显示店名而非裸 storeId。
+  const selectedStoreOutside = form.storeId && !activeStores.some((store) => store.id === form.storeId)
+    ? [{ id: form.storeId, name: campaign?.storeName || "已选门店（未在已加载列表）", businessNo: "", regionName: "" }]
+    : [];
+  const storeSelectOptions = withSelected(nameOptions, activeStores, form.storeId)
+    .concat(selectedStoreOutside)
+    .map((store) => ({ value: store.id, label: store.name, hint: [store.businessNo, store.regionName].filter(Boolean).join(" · ") }));
   const selectedStoreBusinessNo = options.stores.find((store) => store.id === form.storeId)?.businessNo || "";
   const selectBrand = (value) => { setBrandValue(value); patch("storeId", ""); }; // 换品牌即清空旧选择，避免残留其他品牌的门店
   const campaignWindow = () => ({
@@ -327,16 +335,12 @@ export function CampaignWizard({ campaign, step: stepProp = 1, returnTo = "list"
       <div className="field-grid">
         <label className="admin-field"><span>任务名称</span><input value={form.name} onChange={(event) => patch("name", event.target.value)} placeholder="例如：XX 门店 8 月暗访" /></label>
         <label className="admin-field"><span>品牌</span><select value={brandValue} disabled={loading} onChange={(event) => selectBrand(event.target.value)}><option value="">{loading ? "正在加载品牌…" : "请选择品牌"}</option>{brandOptions.map((group) => <option key={group.brandId ?? UNBRANDED} value={group.brandId ?? UNBRANDED}>{group.label}</option>)}</select></label>
-        <label className="admin-field"><span>店名</span><select value={form.storeId} disabled={loading || !brandValue} onChange={(event) => patch("storeId", event.target.value)}><option value="">{!brandValue ? "请先选择品牌" : "请选择门店"}</option>{nameOptions.map((store) => <option key={store.id} value={store.id}>{storeNameOptionLabel(store, nameDuplicates)}</option>)}</select></label>
+        <label className="admin-field"><span>店名</span><SearchSelect ariaLabel="店名" options={storeSelectOptions} value={form.storeId} disabled={loading || !brandValue} placeholder={!brandValue ? "请先选择品牌" : "请选择门店"} onChange={(value) => patch("storeId", value)} onLoadMore={() => loadMore("stores")} hasMore={Boolean(cursors.stores)} loadingMore={loadingMore.stores} /></label>
         <label className="admin-field"><span>店号</span><input value={selectedStoreBusinessNo} readOnly disabled placeholder="选择门店后自动带出" aria-label="店号（自动带出）" /></label>
         <label className="admin-field"><span>探店开始日期</span><input type="date" value={form.visitStartDate} onChange={(event) => patch("visitStartDate", event.target.value)} /></label>
         <label className="admin-field"><span>探店结束日期</span><input type="date" value={form.visitEndDate} onChange={(event) => patch("visitEndDate", event.target.value)} /></label>
         <label className="admin-field"><span>探店时间段</span><span className="time-range"><input type="time" aria-label="探店开始时间" value={form.visitStartTime} onChange={(event) => patch("visitStartTime", event.target.value)} /> 至 <input type="time" aria-label="探店结束时间" value={form.visitEndTime} onChange={(event) => patch("visitEndTime", event.target.value)} /></span></label>
         <label className="admin-field"><span>问卷最终截止</span><input type="datetime-local" value={form.questionnaireDeadlineAt} onChange={(event) => patch("questionnaireDeadlineAt", event.target.value)} /></label>
-      </div>
-      <div className="picker-toolbar">
-        <label className="admin-field"><span>检索门店</span><input value={search.stores} onChange={(event) => setSearch((current) => ({ ...current, stores: event.target.value }))} placeholder="按名称 / 店号 / 区域过滤已加载门店" /></label>
-        {cursors.stores && <button type="button" className="admin-secondary" onClick={() => loadMore("stores")} disabled={loadingMore.stores}>{loadingMore.stores ? "正在加载…" : `加载更多门店（已加载 ${activeStores.length} 家）`}</button>}
       </div>
       <label className="admin-field"><span>共用说明</span><textarea rows="5" value={form.commonInstruction} onChange={(event) => patch("commonInstruction", event.target.value)} placeholder="保密提示、到店时间要求和共同观察重点" /></label>
       {error && <p className="form-message" role="alert">{error}</p>}
