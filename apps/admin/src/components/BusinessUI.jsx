@@ -2,6 +2,108 @@ import { Check, WarningCircle, X } from "@phosphor-icons/react";
 import { useEffect, useId, useRef, useState } from "react";
 import { registerNavigationGuard } from "../router.jsx";
 
+// —— WP4-b 弹窗焦点管理（Modal/FormDialog 专用）——
+// 只叠加焦点与键盘层：回调（onConfirm/onCancel）的调用时机与参数、className、DOM 结构
+// 顺序、表单渲染逻辑、pending/error 的按钮禁用语义一律不动。
+
+// 弹窗容器内可聚焦元素（按 DOM 顺序）；排除禁用与不可见（无盒模型）元素。
+const DIALOG_FOCUSABLE_SELECTOR = "a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])";
+
+function dialogFocusables(container) {
+  if (!container) return [];
+  return Array.from(container.querySelectorAll(DIALOG_FOCUSABLE_SELECTOR)).filter((node) => node.getClientRects().length > 0);
+}
+
+// 焦点归还锚点：打开弹窗的那次交互可能同步卸载了触发元素（如「更多」菜单项点击后
+// 菜单整体收起，弹窗的 effect 执行时 document.activeElement 已回到 body）。这里在
+// document 上捕获 mousedown/focusin，维护一个「最近真实落点」短历史；归还焦点时
+// 优先还给打开前记录的 activeElement，若其已不在文档中，则沿历史从新到旧找第一个
+// 仍在文档中的元素（菜单项已消失即落回仍挂载的「更多」触发按钮）。
+// 弹窗打开期间（含初始落焦/陷阱环绕产生的 focusin）不记录：那些元素随弹窗卸载，
+// 留在历史里只会把真正还能收焦的弹窗外落点挤出窗口。
+const FOCUS_ANCHOR_LIMIT = 6;
+const focusAnchors = [];
+let openDialogCount = 0;
+function recordFocusAnchor(node) {
+  if (openDialogCount > 0) return;
+  if (!(node instanceof HTMLElement) || node === document.body) return;
+  if (focusAnchors[0] === node) return;
+  focusAnchors.unshift(node);
+  if (focusAnchors.length > FOCUS_ANCHOR_LIMIT) focusAnchors.length = FOCUS_ANCHOR_LIMIT;
+}
+function restoreDialogFocus(previous) {
+  if (previous instanceof HTMLElement && previous.isConnected && previous !== document.body) {
+    previous.focus();
+    return;
+  }
+  for (const node of focusAnchors) {
+    if (node instanceof HTMLElement && node.isConnected) {
+      node.focus();
+      return;
+    }
+  }
+}
+if (typeof document !== "undefined") {
+  document.addEventListener("mousedown", (event) => recordFocusAnchor(event.target), true);
+  document.addEventListener("focusin", (event) => recordFocusAnchor(event.target), true);
+}
+
+// 打开时焦点移入弹窗（落点由调用方决定）；关闭/卸载时焦点归还（见 restoreDialogFocus）。
+// 仅依赖 open：落点闭包捕获打开当帧的 props，弹窗存续期间不重复抢焦点、不覆盖归还目标。
+function useDialogInitialFocus(open, getInitialFocus) {
+  useEffect(() => {
+    if (!open) return undefined;
+    const previous = document.activeElement;
+    openDialogCount += 1;
+    getInitialFocus()?.focus();
+    return () => {
+      restoreDialogFocus(previous);
+      openDialogCount -= 1;
+    };
+    // getInitialFocus 每次渲染重建，只需随 open 变化执行一次。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+}
+
+// 弹窗键盘层（仅 open 期间挂在 document 上）：Escape 走调用方传入的既有取消路径
+// （与取消按钮同一函数，天然继承调用方的 pending 拦截）；Tab/Shift+Tab 在容器内
+// 首尾环绕（焦点陷阱），焦点漂移到容器外时 Tab 把焦点拉回弹窗。
+function useDialogKeyboard(open, containerRef, onEscape) {
+  const escapeRef = useRef(onEscape);
+  escapeRef.current = onEscape;
+  useEffect(() => {
+    if (!open) return undefined;
+    const handleKeyDown = (event) => {
+      if (event.key === "Escape") {
+        escapeRef.current();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const container = containerRef.current;
+      if (!container) return;
+      const focusables = dialogFocusables(container);
+      if (!focusables.length) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const current = document.activeElement;
+      if (!container.contains(current)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      } else if (event.shiftKey && current === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && current === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => document.removeEventListener("keydown", handleKeyDown);
+    // containerRef 是稳定 ref；onEscape 经 escapeRef 每帧取最新值，都不进依赖。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+}
+
 export function StatusBadge({ children, tone = "neutral" }) {
   return <span className={`status-badge status-badge--${tone}`}>{children}</span>;
 }
@@ -21,10 +123,20 @@ export function Modal({ open, title, description, error = "", confirmLabel = "�
   // 每个实例独立的无障碍标题 id：同屏多个弹窗（如「保存题目设置？」确认 + 「有未保存的修改」
   // 离开警告）时，可访问名称互不串扰、顶层提示可被准确定位。
   const titleId = useId();
+  const cardRef = useRef(null);
+  // 初始焦点（WP4-b）：danger/error 弹窗落「取消」——破坏性操作默认停在安全侧，误按
+  // Enter/Space 不会直接确认删除类动作；普通弹窗落「确认」主按钮——高频路径少一次 Tab。
+  // 弹窗内 DOM 顺序固定为 [取消, 确认]，首尾元素即对应二者。
+  useDialogInitialFocus(open, () => {
+    const focusables = dialogFocusables(cardRef.current);
+    return danger || error ? focusables[0] : focusables[focusables.length - 1];
+  });
+  // Esc 与取消按钮走同一 onCancel（各调用方自带 pending 拦截，如 !confirm?.pending）。
+  useDialogKeyboard(open, cardRef, onCancel);
   if (!open) return null;
   return (
     <div className="modal-backdrop" role="presentation" onMouseDown={onCancel}>
-      <section className="modal-card" role="dialog" aria-modal="true" aria-labelledby={titleId} onMouseDown={(event) => event.stopPropagation()}>
+      <section ref={cardRef} className="modal-card" role="dialog" aria-modal="true" aria-labelledby={titleId} onMouseDown={(event) => event.stopPropagation()}>
         <div className={`modal-card__icon ${danger || error ? "is-danger" : ""}`}>
           {danger || error ? <WarningCircle size={26} weight="fill" /> : <Check size={24} weight="bold" />}
         </div>
@@ -86,6 +198,19 @@ export function FormDialog({ open, title, description, fields = [], initialValue
     if (isDirty()) { setConfirmDiscard(true); return; }
     onCancel();
   };
+  // —— WP4-b 焦点管理 ——
+  const formCardRef = useRef(null);
+  const discardCardRef = useRef(null);
+  // 表单弹窗初始焦点落第一个可聚焦控件（fields 渲染在动作按钮之前，即第一个输入框；
+  // 若打开时输入框处于禁用态则自然落到首个可用元素）。
+  useDialogInitialFocus(open, () => dialogFocusables(formCardRef.current)[0]);
+  // 脏态「放弃确认」是最上层弹窗：打开时焦点移入其首个按钮（「继续填写」= 安全侧，
+  // 与 Modal danger 规则一致），关闭（继续填写/Esc）时焦点回表单内原位置；整个
+  // FormDialog 同时关闭时，归还逻辑会沿锚点历史落到原始触发按钮。
+  useDialogInitialFocus(open && confirmDiscard, () => dialogFocusables(discardCardRef.current)[0]);
+  // Esc/Tab 作用域跟随最上层弹窗：确认层打开期间表单层键盘让位。
+  useDialogKeyboard(open && !confirmDiscard, formCardRef, attemptCancel);
+  useDialogKeyboard(open && confirmDiscard, discardCardRef, () => setConfirmDiscard(false));
   if (!open) return null;
   const invalid = (field) => {
     const value = String(values[field.name] || "").trim();
@@ -101,7 +226,7 @@ export function FormDialog({ open, title, description, fields = [], initialValue
   return (
     <>
       <div className="modal-backdrop" role="presentation" onMouseDown={attemptCancel}>
-        <section className="modal-card modal-card--form" role="dialog" aria-modal="true" aria-labelledby={titleId} onMouseDown={(event) => event.stopPropagation()}>
+        <section ref={formCardRef} className="modal-card modal-card--form" role="dialog" aria-modal="true" aria-labelledby={titleId} onMouseDown={(event) => event.stopPropagation()}>
           <div className={`modal-card__icon ${danger ? "is-danger" : ""}`}>
             {danger ? <WarningCircle size={26} weight="fill" /> : <Check size={24} weight="bold" />}
           </div>
@@ -129,7 +254,7 @@ export function FormDialog({ open, title, description, fields = [], initialValue
       </div>
       {confirmDiscard && (
         <div className="modal-backdrop" role="presentation" onMouseDown={() => setConfirmDiscard(false)}>
-          <section className="modal-card" role="dialog" aria-modal="true" aria-labelledby={discardTitleId} onMouseDown={(event) => event.stopPropagation()}>
+          <section ref={discardCardRef} className="modal-card" role="dialog" aria-modal="true" aria-labelledby={discardTitleId} onMouseDown={(event) => event.stopPropagation()}>
             <div className="modal-card__icon is-danger"><WarningCircle size={26} weight="fill" /></div>
             <h2 id={discardTitleId}>放弃填写的内容？</h2>
             <p>关闭弹窗将丢失已填写但未提交的内容。</p>
