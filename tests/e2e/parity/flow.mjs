@@ -1,4 +1,4 @@
-// Q 组：问卷/提交/任务页场景脚本（Q1–Q7）。本阶段【只写不跑】——不启动开发者工具/API/代理/数据库，
+// Q 组：问卷/提交/任务页场景脚本（Q1–Q8）。本阶段【只写不跑】——不启动开发者工具/API/代理/数据库，
 // 运行由包工头统一排期：
 //   node tests/e2e/parity/flow.mjs 2>&1 | tee /Users/michaelzhu/Documents/agent-reports/miniapp-parity-e2e/flow-$(date +%Y%m%d-%H%M%S).log
 //
@@ -10,6 +10,9 @@
 //   Q5 提交被注入 409 SUBMIT_PROCESSING(retryable) → retryable_failed → 重试提交（同 submitToken）成功
 //   Q6 提交被注入 409 TASK_OVERDUE(requiresNewToken) → refresh_required → 「刷新」重载回 draft
 //   Q7 Q5 提交成功后 reLaunch 任务页点「继续填写」→ 不跳问卷页且重新拉取聚合
+//   Q8 同一探员连续提交两个不同任务 → 两次 submitToken 不同且非全零；两 attempt 均 submitted；
+//      idempotency_keys(questionnaire_submit) 恰 2 条不同键、各自对应正确 attempt_id；第二次提交
+//      的响应归属第二个任务（submittedAt 单调推进，非第一次结果的幂等重放）
 //
 // 关键取舍（动手前已核对源码）：
 //   1) Q1/Q2 的网络恢复回调采用【直调页面实例 networkListener({isConnected:true})】
@@ -43,7 +46,8 @@ import { fileURLToPath } from "node:url";
 import { setupParityEnv, SESSION_STORAGE_KEY, PARITY_PUBLIC_CONFIG } from "./env.mjs";
 
 const projectRoot = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
-const REPORT_DIR = "/Users/michaelzhu/Documents/agent-reports/miniapp-parity-e2e";
+// 证据输出目录：PARITY_REPORT_DIR 可覆盖（默认原路径）。
+const REPORT_DIR = process.env.PARITY_REPORT_DIR || "/Users/michaelzhu/Documents/agent-reports/miniapp-parity-e2e";
 const FIXTURE_RECEIPT_PNG = join(projectRoot, "tests/fixtures/ocr-sample-receipt.png");
 const CLI_PATH = "/Applications/wechatwebdevtools.app/Contents/MacOS/cli";
 const Q3_REMARK = "对齐验收：现场发现问题说明";
@@ -446,7 +450,9 @@ async function scenarioQ2({ env, miniProgram }) {
 }
 
 // ---- Q3：问题页填说明 + 直传 1 张照片 + 确认 ----
-async function scenarioQ3({ env, miniProgram }) {
+// 签名收整个 ctx：IDE 导航卡死兜底要用 ctx.restartIde / ctx.miniProgram（重启后的新会话）。
+async function scenarioQ3(ctx) {
+  const { env, miniProgram } = ctx;
   const scene = await setupParityEnv({ fresh: true });
   console.error(`[q3] scene ready ${now()} attempt=${scene.assignment.attemptId}`);
   const question = await firstEnabledQuestion(scene);
@@ -700,6 +706,91 @@ async function scenarioQ7({ env, miniProgram, q5 }) {
   return { attemptId: assignment.attemptId, premise };
 }
 
+// ---- Q8：同一探员连续提交两个不同任务 → 幂等记录互不串扰（secureUuid 修复回归）----
+// 修复前（6e24ef4 之前）：secureUuid 恒返回全零 UUID → 两次提交撞同一幂等键
+// （idempotency_keys UNIQUE(actor_id,scope,idempotency_key)），第二次提交重放第一次任务的
+// succeeded 响应。提交响应体只有 {status,submittedAt}、不含 attempt id，故「第二次响应归属
+// 第二个任务」用四点组合证据闭环：a) token 不同且非全零；b) 两键各自 attempt_id 映射正确；
+// c) 第二次 POST 走 attempt2 自己的端点且 200；d) 行2 响应 submittedAt 晚于行1、页面两次
+// submittedAt 不同且第二次===行2 响应值。
+const isAllZeroUuid = (token) => typeof token === "string" && /^0+$/.test(token.replace(/-/g, ""));
+
+async function scenarioQ8(ctx) {
+  const { env, miniProgram } = ctx;
+  // 同一探员（共享 session/inspectorId）连续两个不同 assignment、各自 fresh attempt（env 现有能力，零扩展）
+  const taskA = await setupParityEnv({ fresh: true });
+  const taskB = await setupParityEnv({ fresh: true });
+  const attemptA = taskA.assignment.attemptId;
+  const attemptB = taskB.assignment.attemptId;
+  assert.notEqual(attemptA, attemptB, "两个任务的 attemptId 相同，场景前提不成立");
+  console.error(`[q8] scenes ready attemptA=${attemptA} attemptB=${attemptB}`);
+  // 前提（同 Q5，服务端构造、全部真实 API 经代理）：各 1 张 ready 小票 + 全部题目 scored
+  await uploadReceiptViaHttp(taskA, attemptA);
+  await answerAllQuestionsViaHttp(taskA, attemptA);
+  await uploadReceiptViaHttp(taskB, attemptB);
+  await answerAllQuestionsViaHttp(taskB, attemptB);
+
+  // 两个任务都在小程序里走完「其他记录页 → 提交」（操作方式同 Q5；token 只在内存/库比对，绝不打印）
+  const submitViaUi = async (scene, label) => {
+    await openOtherPage(miniProgram, scene.assignment);
+    console.error(`[q8] ${label} other page loaded ${now()}`);
+    await callPageMethod(miniProgram, 0, "confirm"); // 「提交问卷」按钮：保存记录 + 打开确认弹窗
+    await waitForPage(miniProgram, (s) => s.route === "pages/other/index" && s.data?.confirmOpen === true && s.data?.confirmScore !== null, `等待${label}确认弹窗就绪`, 20000);
+    await callPageMethod(miniProgram, 0, "confirmModalSubmit");
+    const done = await waitForPage(miniProgram, (s) => s.route === "pages/other/index" && s.data?.submitState === "submitted", `等待${label}提交成功`, 30000);
+    assert.equal(done.data.message, "提交成功", `${label}成功文案=${done.data.message}`);
+    const held = await readPageProperty(miniProgram, 0, "submitToken");
+    assert.ok(held.present && typeof held.value === "string" && held.value.length > 0, `${label}提交成功后页面未持有 submitToken`);
+    return { token: held.value, submittedAt: done.data.submittedAt || "" };
+  };
+  const first = await submitViaUi(taskA, "任务一");
+  const second = await submitViaUi(taskB, "任务二");
+
+  // a. 两次 submitToken 不同且都非全零
+  assert.ok(!isAllZeroUuid(first.token), "任务一 submitToken 是全零（secureUuid 回退缺陷复现）");
+  assert.ok(!isAllZeroUuid(second.token), "任务二 submitToken 是全零（secureUuid 回退缺陷复现）");
+  assert.notEqual(second.token, first.token, "两次提交的 submitToken 相同（将撞同一幂等记录）");
+  assert.notEqual(second.submittedAt, first.submittedAt, "页面 submittedAt 两次相同（第二次疑似重放第一次响应）");
+
+  // c. 每次提交都恰好 1 次请求、走各自 attempt 的端点、转发成功
+  const submitMatch = (attemptId) => ({ method: "POST", path: `/api/questionnaires/secret/${attemptId}/submit` });
+  for (const [attemptId, label] of [[attemptA, "任务一"], [attemptB, "任务二"]]) {
+    const hits = env.proxy.hits(submitMatch(attemptId));
+    assert.equal(hits.count, 1, `${label}提交命中数=${hits.count}`);
+    assert.equal(hits.records[0].fault, null, `${label}提交命中故障 fault=${hits.records[0].fault}`);
+    assert.equal(hits.records[0].status, 200, `${label}提交响应 status=${hits.records[0].status}`);
+  }
+
+  // b. 两 attempt 均 submitted、各恰 1 条提交版本
+  const attempts = (await queryPool(env.pool, "SELECT id, status FROM survey_attempts WHERE id IN ($1,$2)", [attemptA, attemptB])).rows;
+  assert.equal(attempts.length, 2, `库里 attempt 行数=${attempts.length}`);
+  for (const row of attempts) assert.equal(row.status, "submitted", `attempt ${row.id} 状态=${row.status}`);
+  const versions = await queryPool(env.pool, "SELECT attempt_id FROM submission_versions WHERE attempt_id IN ($1,$2)", [attemptA, attemptB]);
+  assert.equal(versions.rowCount, 2, `提交版本行数=${versions.rowCount}`);
+
+  // d. 该探员 questionnaire_submit 范围下恰 2 条不同键、各自对应正确 attempt_id、键值=页面 token
+  // （行定位按 attempt_id 映射，不依赖行序/时间序；Q5 等同探员残留记录不落在两个 attempt 上，天然排除）
+  const keys = (await queryPool(env.pool,
+    "SELECT idempotency_key, attempt_id, status, failure_code, response_body_json FROM idempotency_keys WHERE actor_id=$1 AND scope='questionnaire_submit' AND attempt_id IN ($2,$3)",
+    [env.inspector.id, attemptA, attemptB])).rows;
+  assert.equal(keys.length, 2, `幂等键行数=${keys.length}（重放缺陷时只会有 1 行）`);
+  const rowA = keys.find((row) => row.attempt_id === attemptA);
+  const rowB = keys.find((row) => row.attempt_id === attemptB);
+  assert.ok(rowA && rowB, "幂等键未各自映射到正确 attempt_id");
+  assert.notEqual(rowA.idempotency_key, rowB.idempotency_key, "两条幂等键值相同");
+  assert.equal(rowA.idempotency_key, first.token, "任务一入库键值与页面持有的 token 不一致");
+  assert.equal(rowB.idempotency_key, second.token, "任务二入库键值与页面持有的 token 不一致");
+  for (const [row, label] of [[rowA, "任务一"], [rowB, "任务二"]]) {
+    assert.equal(row.status, "succeeded", `${label}幂等键状态=${row.status}`);
+    assert.equal(row.failure_code, null, `${label}幂等键残留 failure_code=${row.failure_code}`);
+  }
+  const firstResponse = rowA.response_body_json || {};
+  const secondResponse = rowB.response_body_json || {};
+  assert.ok(secondResponse.submittedAt > firstResponse.submittedAt, "第二次响应 submittedAt 未晚于第一次（疑似重放第一次结果）");
+  assert.equal(second.submittedAt, secondResponse.submittedAt, "页面展示的 submittedAt 与第二次响应不一致（第二次响应不是第二个任务自己的）");
+  return { attemptA, attemptB };
+}
+
 // ---- 主流程：环境 → fixture 副本 → 启动 IDE → 逐场景（失败不中断）→ 汇总 ----
 async function main() {
   const scenarios = [
@@ -710,6 +801,7 @@ async function main() {
     { id: "Q5", title: "提交409可重试后同token重试成功", run: (ctx) => scenarioQ5(ctx) },
     { id: "Q6", title: "提交409需换token后刷新恢复", run: (ctx) => scenarioQ6(ctx) },
     { id: "Q7", title: "已提交任务继续填写不跳问卷且重拉数据", run: (ctx) => scenarioQ7(ctx) },
+    { id: "Q8", title: "同一探员连续提交两个任务幂等键互不串扰", run: (ctx) => scenarioQ8(ctx) },
   ];
   const results = [];
   const exceptions = [];
@@ -722,6 +814,7 @@ async function main() {
     env = await setupParityEnv();
     console.error(`[flow] env ready: apiBase=${env.apiBase} upstream=${env.upstreamBase} attempt=${env.assignment.attemptId}`);
     await mkdir(REPORT_DIR, { recursive: true });
+    console.error(`[flow] report dir: ${REPORT_DIR}`);
 
     console.error("[flow] preparing fixture project copy...");
     fixtureProject = await prepareMiniappProjectForFixture();
