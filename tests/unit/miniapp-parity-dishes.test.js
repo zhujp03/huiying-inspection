@@ -62,6 +62,7 @@ function installWx({ files = {}, storage = {} } = {}) {
   const fileMap = new Map(Object.entries(files));
   const storeMap = new Map(Object.entries({ "junde:session": SESSION, ...storage }));
   const chooseMediaHandlers = [];
+  let randomSeq = 0;
   globalThis.wx = {
     getStorageSync: (key) => (storeMap.has(key) ? storeMap.get(key) : ""),
     setStorageSync: (key, value) => { storeMap.set(key, value); },
@@ -75,7 +76,15 @@ function installWx({ files = {}, storage = {} } = {}) {
     }),
     getImageInfo: (options) => options.success({ type: "jpeg" }),
     chooseMedia: (options) => { chooseMediaHandlers.push(options); },
-    getRandomValues: (bytes) => { for (let i = 0; i < bytes.length; i += 1) bytes[i] = (i * 7 + 3) & 0xff; return bytes; },
+    // 微信真实签名：wx.getRandomValues({ length, success, fail })，随机字节经 success(res).randomValues（ArrayBuffer）异步返回。
+    // 绝不同步填充调用方传入的缓冲；参数不合法时不做任何事（与真实 API 行为一致）。
+    getRandomValues(options) {
+      if (!options || typeof options.length !== "number" || typeof options.success !== "function") return;
+      const bytes = new Uint8Array(options.length);
+      for (let i = 0; i < bytes.length; i += 1) bytes[i] = ((randomSeq + i) * 7 + 3) & 0xff;
+      randomSeq += options.length;
+      setTimeout(() => options.success({ randomValues: bytes.buffer }), 0);
+    },
     showToast: vi.fn(),
     showModal: vi.fn(),
     showActionSheet: vi.fn(),

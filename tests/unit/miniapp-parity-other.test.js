@@ -23,12 +23,20 @@ afterEach(() => { vi.restoreAllMocks(); delete globalThis.wx; delete globalThis.
 
 function memoryWx(overrides = {}) {
   const storage = new Map();
+  let randomSeq = 0;
   const wx = {
     getStorageSync: (key) => (storage.has(key) ? storage.get(key) : ""),
     setStorageSync: (key, value) => { storage.set(key, value); },
     removeStorageSync: (key) => { storage.delete(key); },
-    // secureUuid 的确定性随机源：同一批调用产出同一 token，便于断言「同 token 重试」。
-    getRandomValues: (bytes) => { for (let i = 0; i < bytes.length; i += 1) bytes[i] = (i * 7 + 3) % 256; },
+    // 微信真实签名：wx.getRandomValues({ length, success, fail })，随机字节经 success(res).randomValues（ArrayBuffer）异步返回。
+    // 绝不同步填充调用方传入的缓冲；「同 token 重试」断言依赖页面复用 submitToken 的行为，而非 mock 字节恒定。
+    getRandomValues(options) {
+      if (!options || typeof options.length !== "number" || typeof options.success !== "function") return;
+      const bytes = new Uint8Array(options.length);
+      for (let i = 0; i < bytes.length; i += 1) bytes[i] = ((randomSeq + i) * 7 + 3) % 256;
+      randomSeq += options.length;
+      setTimeout(() => options.success({ randomValues: bytes.buffer }), 0);
+    },
     request: () => ({}),
     showToast: vi.fn(),
     redirectTo: vi.fn(),
