@@ -1,5 +1,6 @@
 // R 组小票场景对齐验收（微信开发者工具模拟器 + 真实 API + 真实库 + 故障注入代理）。
-// 运行：node tests/e2e/parity/receipts.mjs 2>&1 | tee /Users/michaelzhu/Documents/agent-reports/miniapp-parity-e2e/receipts-<时间戳>.log
+// 运行：node tests/e2e/parity/receipts.mjs 2>&1 | tee "<REPORT_DIR>/receipts-<时间戳>.out"
+// 留证目录：环境变量 PARITY_REPORT_DIR 可覆盖，默认 /Users/michaelzhu/Documents/agent-reports/miniapp-parity-e2e。
 //
 // 场景 R1..R6 全部跑在 pages/dishes/index 上；每个场景 setupParityEnv({ fresh: true })
 // 新建 attempt（互不影响），场景失败不中断其他场景，任一 FAIL 进程退出码为 1。
@@ -17,7 +18,7 @@ import { fileURLToPath } from "node:url";
 import { setupParityEnv, SESSION_STORAGE_KEY, PARITY_PUBLIC_CONFIG } from "./env.mjs";
 
 const projectRoot = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
-const REPORT_DIR = "/Users/michaelzhu/Documents/agent-reports/miniapp-parity-e2e";
+const REPORT_DIR = process.env.PARITY_REPORT_DIR || "/Users/michaelzhu/Documents/agent-reports/miniapp-parity-e2e";
 const WECHAT_CLI_PATH = "/Applications/wechatwebdevtools.app/Contents/MacOS/cli";
 const PNG_FIXTURE_PATH = join(projectRoot, "tests", "fixtures", "ocr-sample-receipt.png");
 const CONFIG_DELAY_MS = 3000; // R6：client-config 晚到窗口（≥3 秒）。
@@ -34,6 +35,10 @@ const { prepareMiniappProjectForFixture, stopDevTools } = requireFromRoot("./tes
 // 服务端魔数闸只认 PNG signature，size/sha256 两边口径一致）。
 const receiptImageA = readFileSync(PNG_FIXTURE_PATH);
 const receiptImageB = Buffer.concat([receiptImageA, Buffer.from([0])]);
+// R7 的三张可分辨图：同一 fixture 各追加 1 个不同的尾字节 0x01/0x02/0x03（R5 的 B=+1 字节同款先例：
+// 解码器忽略 IEND 后尾数据，服务端魔数闸只认 PNG signature；三份字节互异 → sha256 互异，避开
+// receipt_attachments_active_sha_uq，且使「行 ↔ 图片」构成可断言的双射）。
+const receiptImagesR7 = [0x01, 0x02, 0x03].map((tail) => Buffer.concat([receiptImageA, Buffer.from([tail])]));
 const sha256Hex = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
@@ -567,6 +572,72 @@ async function scenarioR6(miniProgram, env, evidence) {
   }
 }
 
+// ---- R7：同一个会话一次选 3 张图（secureUuid 修复回归的加强版，chooseMedia 一次返回 3 个文件）。----
+// 通过标准：① 页面侧 3 个待传项 clientFileId 互不相同、非全零、UUID 形态（修复前 secureUuid 恒全零
+// 时三项共 id，第一张完成会连带清掉排队项——R5 上一轮 FAIL 形态）；② init/complete/签名直传各恰好
+// 3 次，complete[i].id < init[i+1].id 证明串行队列；③ 库同 attempt 最终 3 行 ready、client_file_id
+// 互异且与页面侧集合一致；④ 每行 sha256 与对应图片字节一致：三张图 = fixture 各追加 0x01/0x02/0x03
+// 尾字节（注释见 receiptImagesR7），三摘要互异 → 集合相等即构成双射。
+async function scenarioR7(miniProgram, env, evidence) {
+  const assignment = env.assignment;
+  const expectedShas = receiptImagesR7.map((bytes) => sha256Hex(bytes));
+  await injectPublicConfig(miniProgram, PARITY_PUBLIC_CONFIG);
+  const files = [];
+  for (const [index, bytes] of receiptImagesR7.entries()) {
+    files.push(await prepareLocalImage(miniProgram, `parity-receipt-r7${"abc"[index]}.png`, bytes));
+  }
+  await withChooseMediaMock(miniProgram, files, async () => {
+    await openDishesPage(miniProgram, assignment);
+    await triggerChooseReceipts(miniProgram);
+    // 终态等待期间持续采样：3 个待传项由一次 setData 同时入列，串行上传必然存在
+    // 「3 项同屏」窗口，从中取出 3 个 clientFileId 做页面侧唯一性断言与库对账。
+    const pendingSamples = [];
+    const terminal = (s) => s.pendingReceipts.length === 0 && s.receipts.length === 3 && s.receipts.every((item) => item.status === "ready");
+    const started = Date.now();
+    let snapshot = await pageSnapshot(miniProgram);
+    while (!terminal(snapshot) && Date.now() - started < 90000) {
+      if (snapshot.pendingReceipts.length > 0 && pendingSamples.length < 60) {
+        pendingSamples.push({ elapsedMs: Date.now() - started, items: snapshot.pendingReceipts.map((item) => ({ clientFileId: item.clientFileId, status: item.status })) });
+      }
+      await sleep(40);
+      snapshot = await pageSnapshot(miniProgram);
+    }
+    if (!terminal(snapshot)) {
+      // 失败即缺陷取证：库行数、页内 3 个待传项 id 是否撞车，全部写进断言消息与留档。
+      const rows = await attemptReceiptRows(env, assignment.attemptId).catch(() => null);
+      markPhase(env, evidence, "on-failure");
+      evidence.failureRows = rows;
+      evidence.pendingSamples = pendingSamples;
+      assert.ok(terminal(snapshot), `R7 三张小票未全部 ready（快照：${JSON.stringify(snapshot).slice(0, 200)}；库行：${JSON.stringify(rows)}；页内待传项采样：${JSON.stringify(pendingSamples.slice(0, 5))}）`);
+    }
+    assert.equal(snapshot.readyCount, 3, `readyCount=${snapshot.readyCount}`);
+    const tripleSample = pendingSamples.find((sample) => sample.items.length === 3);
+    assert.ok(tripleSample, `未采样到 3 个待传项同屏的瞬间（共 ${pendingSamples.length} 条样本）：${JSON.stringify(pendingSamples.slice(0, 5))}`);
+    const pageIds = tripleSample.items.map((item) => item.clientFileId);
+    assert.equal(new Set(pageIds).size, 3, `3 个待传项 clientFileId 必须互不相同，实际：${JSON.stringify(pageIds)}——若撞车即 secureUuid 回归`);
+    for (const id of pageIds) {
+      assert.match(id, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/, `clientFileId 应为 UUID 形态，实际 ${id}`);
+      assert.ok(!/^0+$/.test(id.replace(/-/g, "")), `clientFileId 不得为全零，实际 ${id}`);
+    }
+    const inits = env.proxy.hits(initMatcher(assignment.attemptId));
+    const completes = env.proxy.hits(completeMatcher(assignment.attemptId));
+    const uploads = env.proxy.hits(directUploadMatcher);
+    assert.equal(inits.count, 3, `init 应恰好 3 次，实际 ${inits.count}`);
+    assert.equal(completes.count, 3, `complete 应恰好 3 次，实际 ${completes.count}`);
+    assert.equal(uploads.count, 3, `直传应恰好 3 次，实际 ${uploads.count}`);
+    for (let index = 0; index < 2; index += 1) {
+      assert.ok(completes.records[index].id < inits.records[index + 1].id, `第 ${index + 2} 张的 init 必须在第 ${index + 1} 张 complete 之后（串行队列），记录序不符`);
+    }
+    const rows = await attemptReceiptRows(env, assignment.attemptId);
+    assert.equal(rows.length, 3, `库中应有 3 行附件，实际 ${rows.length}`);
+    assert.ok(rows.every((row) => row.status === "ready"), `库中存在非 ready 行：${JSON.stringify(rows)}`);
+    assert.equal(new Set(rows.map((row) => row.clientFileId)).size, 3, `库中 client_file_id 必须互不相同，实际：${JSON.stringify(rows.map((row) => row.clientFileId))}`);
+    assert.deepEqual([...new Set(rows.map((row) => row.clientFileId))].sort(), [...pageIds].sort(), "库中 client_file_id 集合与页面侧待传项 id 集合不一致");
+    assert.deepEqual([...new Set(rows.map((row) => row.sha256))].sort(), [...expectedShas].sort(), "库中 sha256 集合与三张图片字节摘要不一致（三摘要互异，集合相等即每行与对应图片构成双射）");
+    Object.assign(evidence, { expectedShas, pageIds, tripleSample, rows, init: inits.records, complete: completes.records, directUploads: uploads.count, pendingSamples });
+  });
+}
+
 const SCENARIOS = [
   { id: "R1", title: "选 1 张图上传", run: scenarioR1 },
   { id: "R2", title: "complete 500 后重试", run: scenarioR2 },
@@ -574,6 +645,7 @@ const SCENARIOS = [
   { id: "R4", title: "已知 attachmentId 的失败项移除", run: scenarioR4 },
   { id: "R5", title: "排队第二张自动上传", run: scenarioR5 },
   { id: "R6", title: "配置晚到 3 秒", run: scenarioR6 },
+  { id: "R7", title: "一次选 3 张图", run: scenarioR7 },
 ];
 
 // 单场景包装：fresh attempt、场景前预答问卷、proxy.reset() 隔离；失败不中断后续场景；
