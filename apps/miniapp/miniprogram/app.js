@@ -2,11 +2,14 @@ import { getSession } from "./store/session.js";
 import { createCaptchaAdapter } from "./services/captcha-host.js";
 import { API } from "./services/contracts.generated.js";
 import { RUNTIME_CONFIG } from "./runtime-config.generated.js";
+import { primeSecureRandom } from "./utils/business.js";
 
 const DEVELOP_FALLBACK_API_BASE = "http://127.0.0.1:3000";
 
 App({
   onLaunch() {
+    // 预热 secureUuid 的安全随机池（wx.getRandomValues 是异步接口，必须提前补池）
+    primeSecureRandom();
     const envVersion = wx.getAccountInfoSync?.().miniProgram?.envVersion || "develop";
     // API Origin 由 release:prepare 生成（runtime-config.generated.js，公开值）；
     // 开发环境且未生成时回退到本机地址。用户不再修改源码域名映射。
