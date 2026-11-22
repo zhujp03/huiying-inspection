@@ -6,7 +6,8 @@
 // 00000000-0000-4000-8000-000000000000。
 // 现改为模块级随机字节池：primeSecureRandom() 异步补池（app.onLaunch 预热），
 // secureUuid() 保持同步签名，从池消费；池未就绪时依次回退 globalThis.crypto、
-// Math.random+时间戳+递增计数器。兜底只保证 id 不重复（clientFileId 等标识用途），
+// Math.random+时间戳+递增计数器。老内核无 globalThis（或 crypto 读取抛错）时跳过
+// crypto 直接落兜底。兜底只保证 id 不重复（clientFileId 等标识用途），
 // 不具备密码学强度，不得用于生成任何秘密。
 // 旧错误字符串 SECURE_RANDOM_UNAVAILABLE 保留仅为兼容调用方 try/catch，现不会抛出。
 const SECURE_RANDOM_UNAVAILABLE = "SECURE_RANDOM_UNAVAILABLE";
@@ -63,10 +64,16 @@ export function secureUuid() {
     bytes.set(randomPool.subarray(randomPoolOffset, randomPoolOffset + UUID_BYTE_COUNT));
     randomPoolOffset += UUID_BYTE_COUNT;
     fromPool = true;
-  } else if (globalThis.crypto?.getRandomValues) {
-    globalThis.crypto.getRandomValues(bytes);
   } else {
-    fillUuidBytesWithFallback(bytes);
+    let cryptoApi = null;
+    if (typeof globalThis !== "undefined") {
+      try { cryptoApi = globalThis.crypto; } catch { cryptoApi = null; }
+    }
+    if (cryptoApi?.getRandomValues) {
+      cryptoApi.getRandomValues(bytes);
+    } else {
+      fillUuidBytesWithFallback(bytes);
+    }
   }
   if (!fromPool || randomPoolLimit - randomPoolOffset < RANDOM_REFILL_THRESHOLD) primeSecureRandom();
   bytes[6] = (bytes[6] & 15) | 64;

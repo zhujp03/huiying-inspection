@@ -158,4 +158,24 @@ describe("miniapp secureUuid 修复（wx.getRandomValues 异步语义）", () =>
     expect(id).not.toBe(ALL_ZERO_UUID);
     await flushTimers();
   });
+
+  it("T7 模拟老内核无 globalThis（crypto 读取即抛异常）：池为空时连续 100 个 id 不抛异常、不重复、无全零", async () => {
+    delete globalThis.wx; // 不补池，随机池保持空 → 走 crypto/兜底分支
+    // 真实故障点：老内核上表达式 globalThis.crypto 本身抛 ReferenceError。
+    // Node 里 globalThis 不可删除（规范规定不可配置），故等价模拟为：读取 globalThis.crypto 即抛。
+    Object.defineProperty(globalThis, "crypto", {
+      get() { throw new Error("boom"); },
+      configurable: true,
+    });
+    const { secureUuid } = await loadBusiness();
+    const seen = new Set();
+    for (let i = 0; i < 100; i += 1) {
+      const id = secureUuid();
+      expect(id).toMatch(UUID_V4_RE);
+      expect(id).not.toBe(ALL_ZERO_UUID);
+      seen.add(id);
+    }
+    expect(seen.size).toBe(100);
+    await flushTimers();
+  });
 });
