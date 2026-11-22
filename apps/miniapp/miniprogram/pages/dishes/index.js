@@ -7,6 +7,7 @@ import {
 import { getDraft as getLocalDraft, markDraftSynced, peekDraft as peekDraftLocal, saveDraft as saveLocalDraft } from "../../store/survey.js";
 import { hasSha256Hex, sha256HexOfFile } from "../../utils/digest.js";
 import { parentIsPage, sanitizeSource } from "../../utils/navigation.js";
+import { repairLegacyApplyKey, repairLegacyHighlights, repairLegacyPendingReceipts } from "../../utils/legacy-ids.js";
 import { firstIncompleteQuestion, isBlankExtraDish, secureUuid, validateDish } from "../../utils/business.js";
 import {
   applyOcrDishesOnce, deriveLineTotal, formatCentsToYuan, markDishEdited, nextPollDelay,
@@ -89,20 +90,33 @@ Page({
       // （peekDraft）兜底恢复。dishes/highlights 的本地优先语义不变。
       const localRaw = peekDraftLocal(meta);
       const recovery = local.receiptRecovery?.pendingReceipts?.length ? local.receiptRecovery : (localRaw?.receiptRecovery?.pendingReceipts?.length ? localRaw.receiptRecovery : {});
-      const pendingReceipts = (recovery.pendingReceipts || []).filter((item) => item.localPath).map(projectPendingReceipt);
+      let pendingReceipts = (recovery.pendingReceipts || []).filter((item) => item.localPath).map(projectPendingReceipt);
       // 闪光点：本地未同步优先；否则采用服务端结构化条目；无结构化条目时按旧单条
       // highlight 字符串兜底为一条未持久化条目（首次保存落库，历史数据不丢）。
       // synced 标志是 dishes/highlights 共用语义：两边都以服务端为准才整体置已同步。
       const useLocalHighlights = local.synced === false && Array.isArray(local.highlights);
-      const highlights = useLocalHighlights ? local.highlights.map(rehydrateHighlight) : buildServerHighlights(result.otherRecords || {});
+      let highlights = useLocalHighlights ? local.highlights.map(rehydrateHighlight) : buildServerHighlights(result.otherRecords || {});
       if (!useLocal) saveLocalDraft(meta, { dishes: dishes.map(serialiseDish) });
       if (!useLocalHighlights) saveLocalDraft(meta, { highlights: highlights.map(serializeHighlight) });
       if (!useLocal && !useLocalHighlights) markDraftSynced(meta, meta.revision);
       this.routeMeta = meta;
       this.dirty = Boolean(useLocal) || !(result.dishes || []).length;
       this.recovery = { jobId: recovery.jobId || null, applyKey: recovery.applyKey || null, appliedJobId: recovery.appliedJobId || null };
+      // 本地旧草稿全零 ID 修复：只修本地来源数据（闪光点仅 useLocalHighlights 分支；服务端
+      // 返回的 ID 永不改）。任一有改动则在 setData 后落盘一次，下次 load 幂等不再换新。
+      const serverHighlightIds = new Set((Array.isArray(result.otherRecords?.highlights) ? result.otherRecords.highlights : []).map((item) => item.id));
+      let legacyRepaired = false;
+      if (useLocalHighlights) {
+        const fixedHighlights = repairLegacyHighlights(highlights, serverHighlightIds, secureUuid);
+        if (fixedHighlights.changed) { highlights = fixedHighlights.highlights; legacyRepaired = true; }
+      }
+      const fixedReceipts = repairLegacyPendingReceipts(pendingReceipts, secureUuid);
+      if (fixedReceipts.changed) { pendingReceipts = fixedReceipts.items; legacyRepaired = true; }
+      const fixedRecovery = repairLegacyApplyKey(this.recovery, secureUuid);
+      if (fixedRecovery.changed) { this.recovery = fixedRecovery.recovery; legacyRepaired = true; }
       if (this.configReady) await this.configReady;
       this.setData({ meta, dishes, pendingReceipts, highlights, receiptRequired: Boolean(assignment.receiptRequired), loading: false });
+      if (legacyRepaired) this.persistLocal();
       await this.loadReceipts();
       if (this.recovery.jobId) await this.resumeOcr();
     } catch (error) { this.setData({ loading: false, error: safeMessage(error, "暂时无法加载菜品记录，请重试") }); }
