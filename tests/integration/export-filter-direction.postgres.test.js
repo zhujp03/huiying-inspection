@@ -149,6 +149,19 @@ describe.sequential("PostgreSQL export filter direction", () => {
     await app.close();
   });
 
+  test("提交筛选严格日期校验返回 422，合法日期照常 200", async () => {
+    const cos = fakeCos();
+    const { app, headers } = await createAdminApp(cos);
+    for (const query of ["submittedFrom=abc", "submittedFrom=2026-13-45", "submittedTo=2026-02-30", "submittedTo=2026-1-1"]) {
+      const response = await app.inject({ method: "GET", url: `/api/admin/submissions?${query}`, headers: { cookie: headers.cookie } });
+      expect(response.statusCode, `${query}: ${response.body}`).toBe(422);
+      expect(response.json().error.code).toBe("VALIDATION_FAILED");
+    }
+    const valid = await app.inject({ method: "GET", url: "/api/admin/submissions?submittedFrom=2026-01-01&submittedTo=2026-12-31", headers: { cookie: headers.cookie } });
+    expect(valid.statusCode, valid.body).toBe(200);
+    await app.close();
+  });
+
   test("legacy：存量任务 filters_json 带旧键 issueCountAtLeast 时同义按 <= 处理", async () => {
     const cos = fakeCos();
     const { app, headers, storeId, versionId, userId } = await createAdminApp(cos);

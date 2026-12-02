@@ -53,6 +53,28 @@ async function adminHeaders(app) {
   return { cookie: login.headers["set-cookie"], csrf: login.json().csrfToken };
 }
 
+async function inspectorHeaders(app) {
+  const login = await app.inject({ method: "POST", url: "/api/auth/login", payload: { username: "InspectorOne", password: "A-secure-pass" } });
+  expect(login.statusCode, login.body).toBe(200);
+  return { authorization: `Bearer ${login.json().accessToken}` };
+}
+
+const writeHeaders = (headers) => ({ cookie: headers.cookie, "x-csrf-token": headers.csrf, "idempotency-key": uuidv7() });
+
+// 任务 + 单指派 + 发布 的真实链路；返回两侧 revision 供后续并发/时间窗断言。
+async function createPublishedAssignment(app, headers, world, { startsAt, dueAt, campaignStartsAt = startsAt, campaignDueAt, questionnaireDeadlineAt }) {
+  const campaign = await app.inject({ method: "POST", url: "/api/admin/campaigns", headers: writeHeaders(headers), payload: { name: "时间窗任务", storeId: world.storeId, startsAt: campaignStartsAt, dueAt: campaignDueAt, questionnaireDeadlineAt, commonInstruction: "" } });
+  expect(campaign.statusCode, campaign.body).toBe(201);
+  const campaignId = campaign.json().campaign.id;
+  const assignment = await app.inject({ method: "POST", url: `/api/admin/campaigns/${campaignId}/assignments`, headers: writeHeaders(headers), payload: { inspectorId: world.inspectorId, questionnaireVersionId: world.versionId, taskType: "secret", startsAt, dueAt, budgetLimit: 0, receiptRequired: false, specialInstruction: "", campaignRevision: 0 } });
+  expect(assignment.statusCode, assignment.body).toBe(201);
+  const published = await app.inject({ method: "POST", url: `/api/admin/campaigns/${campaignId}/publish`, headers: writeHeaders(headers), payload: { revision: 1 } });
+  expect(published.statusCode, published.body).toBe(200);
+  return { campaignId, assignmentId: assignment.json().id, campaignRevision: 2, assignmentRevision: 1 };
+}
+
+const putDishes = (app, headers, assignmentId, revision, plannedName = "招牌菜") => app.inject({ method: "PUT", url: `/api/admin/assignments/${assignmentId}/dish-requirements`, headers: writeHeaders(headers), payload: { revision, items: [{ plannedName, quantity: 1, required: true, allowSubstitution: false }] } });
+
 describe.sequential("campaign questionnaire deadline", () => {
   beforeEach(async () => {
     if (!pool) return;
@@ -136,6 +158,63 @@ describe.sequential("campaign questionnaire deadline", () => {
       expect(submitted.statusCode).toBe(409);
       expect(submitted.json().error.code).toBe("TASK_OVERDUE");
     }
+    await app.close();
+  });
+
+  test("dish requirements reject not-yet-started and overdue assignments, and bump the campaign revision on success", async () => {
+    const world = await seedWorld(pool);
+    const app = buildApp({ config, pool, logger: false, providers });
+    const headers = await adminHeaders(app);
+    // 已发布但未到开始时间 → 409
+    const future = await createPublishedAssignment(app, headers, world, { startsAt: new Date(Date.now() + 10 * 60_000).toISOString(), dueAt: new Date(Date.now() + 70 * 60_000).toISOString(), campaignDueAt: new Date(Date.now() + 70 * 60_000).toISOString(), questionnaireDeadlineAt: new Date(Date.now() + 7_200_000).toISOString() });
+    const notStarted = await putDishes(app, headers, future.assignmentId, future.assignmentRevision);
+    expect(notStarted.statusCode, notStarted.body).toBe(409);
+    // 已开始且未逾期 → 成功，父任务 revision +1
+    const started = await createPublishedAssignment(app, headers, world, { startsAt: new Date(Date.now() - 10 * 60_000).toISOString(), dueAt: new Date(Date.now() + 60 * 60_000).toISOString(), campaignDueAt: new Date(Date.now() + 70 * 60_000).toISOString(), questionnaireDeadlineAt: new Date(Date.now() + 7_200_000).toISOString() });
+    const saved = await putDishes(app, headers, started.assignmentId, started.assignmentRevision);
+    expect(saved.statusCode, saved.body).toBe(200);
+    expect(Number((await pool.query("SELECT revision FROM audit_campaigns WHERE id=$1", [started.campaignId])).rows[0].revision)).toBe(started.campaignRevision + 1);
+    // 逾期（同事务 advance 后 overdue）→ 409
+    const overdue = await createPublishedAssignment(app, headers, world, { startsAt: new Date(Date.now() - 2 * 3_600_000).toISOString(), dueAt: new Date(Date.now() - 5 * 60_000).toISOString(), campaignStartsAt: new Date(Date.now() - 2 * 3_600_000).toISOString(), campaignDueAt: new Date(Date.now() + 60 * 60_000).toISOString(), questionnaireDeadlineAt: new Date(Date.now() + 7_200_000).toISOString() });
+    const rejected = await putDishes(app, headers, overdue.assignmentId, overdue.assignmentRevision);
+    expect(rejected.statusCode, rejected.body).toBe(409);
+    expect(rejected.json().error.code).toBe("REVISION_CONFLICT");
+    await app.close();
+  });
+
+  test("inspector detail endpoint hides draft assignments", async () => {
+    const world = await seedWorld(pool);
+    const app = buildApp({ config, pool, logger: false, providers });
+    const headers = await adminHeaders(app);
+    const startsAt = new Date(Date.now() + 10 * 60_000).toISOString();
+    const dueAt = new Date(Date.now() + 70 * 60_000).toISOString();
+    const campaign = await app.inject({ method: "POST", url: "/api/admin/campaigns", headers: writeHeaders(headers), payload: { name: "草稿可见性任务", storeId: world.storeId, startsAt, dueAt, questionnaireDeadlineAt: new Date(Date.now() + 7_200_000).toISOString(), commonInstruction: "" } });
+    expect(campaign.statusCode, campaign.body).toBe(201);
+    const assignment = await app.inject({ method: "POST", url: `/api/admin/campaigns/${campaign.json().campaign.id}/assignments`, headers: writeHeaders(headers), payload: { inspectorId: world.inspectorId, questionnaireVersionId: world.versionId, taskType: "secret", startsAt, dueAt, budgetLimit: 0, receiptRequired: false, specialInstruction: "", campaignRevision: 0 } });
+    expect(assignment.statusCode, assignment.body).toBe(201);
+    const detail = await app.inject({ method: "GET", url: `/api/assignments/${assignment.json().id}`, headers: await inspectorHeaders(app) });
+    expect(detail.statusCode, detail.body).toBe(404);
+    expect(detail.json().error.code).toBe("ASSIGNMENT_NOT_FOUND");
+    await app.close();
+  });
+
+  test("rejects a budget above the int4 cents ceiling with BUDGET_INVALID", async () => {
+    const world = await seedWorld(pool);
+    const app = buildApp({ config, pool, logger: false, providers });
+    const headers = await adminHeaders(app);
+    const startsAt = new Date(Date.now() + 10 * 60_000).toISOString();
+    const dueAt = new Date(Date.now() + 70 * 60_000).toISOString();
+    const campaign = await app.inject({ method: "POST", url: "/api/admin/campaigns", headers: writeHeaders(headers), payload: { name: "预算上限任务", storeId: world.storeId, startsAt, dueAt, questionnaireDeadlineAt: new Date(Date.now() + 7_200_000).toISOString(), commonInstruction: "" } });
+    expect(campaign.statusCode, campaign.body).toBe(201);
+    const campaignId = campaign.json().campaign.id;
+    const payload = (budgetLimit) => ({ inspectorId: world.inspectorId, questionnaireVersionId: world.versionId, taskType: "secret", startsAt, dueAt, budgetLimit, receiptRequired: false, specialInstruction: "", campaignRevision: 0 });
+    const tooLarge = await app.inject({ method: "POST", url: `/api/admin/campaigns/${campaignId}/assignments`, headers: writeHeaders(headers), payload: payload(2147483648) });
+    expect(tooLarge.statusCode, tooLarge.body).toBe(422);
+    expect(tooLarge.json().error.code).toBe("BUDGET_INVALID");
+    // 边界内的大额预算照常落库（分）
+    const accepted = await app.inject({ method: "POST", url: `/api/admin/campaigns/${campaignId}/assignments`, headers: writeHeaders(headers), payload: payload(20_000_000) });
+    expect(accepted.statusCode, accepted.body).toBe(201);
+    expect((await pool.query("SELECT budget_limit_cents FROM audit_assignments WHERE id=$1", [accepted.json().id])).rows[0].budget_limit_cents).toBe(2_000_000_000);
     await app.close();
   });
 });

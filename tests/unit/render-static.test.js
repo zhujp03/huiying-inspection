@@ -36,8 +36,10 @@ describe.sequential("render static hosting", () => {
     await mkdir(path.join(adminDist, "assets"), { recursive: true });
     await writeFile(path.join(webDist, "index.html"), WEB_INDEX);
     await writeFile(path.join(webDist, "assets", "web.js"), WEB_JS);
+    await writeFile(path.join(webDist, "assets", "web.js.map"), "SOURCE-MAP-SENTINEL");
     await writeFile(path.join(adminDist, "index.html"), ADMIN_INDEX);
     await writeFile(path.join(adminDist, "assets", "admin.js"), ADMIN_JS);
+    await writeFile(path.join(adminDist, "assets", "admin.js.map"), "SOURCE-MAP-SENTINEL");
   });
   afterAll(async () => {
     await rm(root, { recursive: true, force: true });
@@ -131,6 +133,43 @@ describe.sequential("render static hosting", () => {
     const missingJs = await app.inject({ method: "GET", url: "/assets/missing.js" });
     expect(missingJs.statusCode).toBe(404);
     expect(missingJs.body).not.toContain("web-h5-marker");
+    await app.close();
+  });
+
+  it("never serves source maps, marks HTML no-cache, and sends nosniff on every static response", async () => {
+    const app = await buildWithDists();
+    for (const url of ["/assets/web.js.map", "/admin/assets/admin.js.map"]) {
+      const response = await app.inject({ method: "GET", url });
+      expect(response.statusCode, url).toBe(404);
+      expect(response.body, url).not.toContain("SOURCE-MAP-SENTINEL");
+      expect(response.headers["x-content-type-options"], url).toBe("nosniff");
+    }
+
+    // 直访 /index.html 也必须 no-cache（不能按 300s 缓存入口 HTML）。
+    const directIndex = await app.inject({ method: "GET", url: "/index.html" });
+    expect(directIndex.statusCode).toBe(200);
+    expect(directIndex.headers["content-type"]).toContain("text/html");
+    expect(directIndex.headers["cache-control"]).toBe("no-cache");
+    expect(directIndex.headers["x-content-type-options"]).toBe("nosniff");
+
+    const adminIndex = await app.inject({ method: "GET", url: "/admin/" });
+    expect(adminIndex.headers["x-content-type-options"]).toBe("nosniff");
+    const asset = await app.inject({ method: "GET", url: "/assets/web.js" });
+    expect(asset.headers["x-content-type-options"]).toBe("nosniff");
+    const api404 = await app.inject({ method: "GET", url: "/api/not-exist" });
+    expect(api404.headers["x-content-type-options"]).toBe("nosniff");
+    await app.close();
+  });
+
+  it("blocks traversal and NUL bytes in the H5 SPA fallback", async () => {
+    const app = await buildWithDists();
+    // 注：inject 会在进入 handler 前归一化裸 %2e%2e 点段，故用保留在请求 URL 中的编码形式断言。
+    for (const url of ["/..%2Fsome-page", "/a/..%2Fsome-page", "/some%00page"]) {
+      const response = await app.inject({ method: "GET", url });
+      expect(response.statusCode, url).toBe(404);
+      expect(response.body, url).not.toContain("web-h5-marker");
+      expect(response.headers["x-content-type-options"], url).toBe("nosniff");
+    }
     await app.close();
   });
 

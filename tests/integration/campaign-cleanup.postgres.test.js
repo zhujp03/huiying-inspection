@@ -2,7 +2,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import pg from "pg";
 import { buildApp } from "../../apps/api/src/app.js";
 import { createPasswordService } from "../../apps/api/src/auth/passwords.js";
-import { encrypt, hmac, normalizePhone } from "../../apps/api/src/auth/crypto.js";
+import { encrypt, hmac, normalizePhone, opaqueToken } from "../../apps/api/src/auth/crypto.js";
 import { seedRbac } from "../../db/seeds/rbac.mjs";
 import { uuidv7 } from "../../apps/api/src/ids.js";
 
@@ -21,7 +21,7 @@ const config = {
 };
 const providers = { verifyCaptcha: async () => true, sendSms: async () => ({ messageId: "test-message" }) };
 
-async function seedAdmin(pool, { role = "super_admin", username = "CleanupAdmin", phone = "13600000000", scope = "all", scopeRegionId = null } = {}) {
+async function seedAdmin(pool, { role = "super_admin", roles = null, username = "CleanupAdmin", phone = "13600000000", scope = "all", scopeRegionId = null } = {}) {
   const passwords = createPasswordService();
   const passwordHash = await passwords.hash("A-secure-pass");
   const encryptionKey = Buffer.from(config.PHONE_ENCRYPTION_KEY_BASE64, "base64");
@@ -29,12 +29,26 @@ async function seedAdmin(pool, { role = "super_admin", username = "CleanupAdmin"
   await pool.query(`INSERT INTO users (id,username_display,username_normalized,display_name,phone_ciphertext,phone_lookup_hmac,phone_verified_at,password_hash,status)
     VALUES ($1,$2,$3,'清理管理员',$4,$5,now(),$6,'approved_active')`,
     [adminId, username, username.toLowerCase(), encrypt(encryptionKey, normalizePhone(phone)), hmac(config.AUTH_TOKEN_HMAC_KEY, normalizePhone(phone)), passwordHash]);
-  const roleRow = await pool.query("SELECT id FROM roles WHERE code = $1", [role]);
-  await pool.query("INSERT INTO user_roles (id,user_id,role_id) VALUES ($1,$2,$3)", [uuidv7(), adminId, roleRow.rows[0].id]);
+  for (const code of roles || [role]) {
+    const roleRow = await pool.query("SELECT id FROM roles WHERE code = $1", [code]);
+    await pool.query("INSERT INTO user_roles (id,user_id,role_id) VALUES ($1,$2,$3)", [uuidv7(), adminId, roleRow.rows[0].id]);
+  }
   // scope=region 需要绑定一个具体区域（user_data_scopes CHECK）；绑定后仍不覆盖目标门店，用于范围断言测试
   if (scope === "all") await pool.query("INSERT INTO user_data_scopes (id,user_id,scope_type) VALUES ($1,$2,'all')", [uuidv7(), adminId]);
   else await pool.query("INSERT INTO user_data_scopes (id,user_id,scope_type,region_id) VALUES ($1,$2,'region',$3)", [uuidv7(), adminId, scopeRegionId]);
   return { adminId, username, password: "A-secure-pass" };
+}
+
+// 多角色（super_admin+inspector）账号的主角色按字母序会是 inspector，后台登录入口会拒绝；
+// 这里直接落一条合法 admin 会话，验证路由层授权不再被 ORDER BY r.code LIMIT 1 误伤。
+async function seedAdminSession(pool, userId) {
+  const rawToken = opaqueToken();
+  const csrfToken = hmac(config.AUTH_TOKEN_HMAC_KEY, `admin-csrf:${rawToken}`);
+  const version = (await pool.query("SELECT session_version FROM users WHERE id=$1", [userId])).rows[0].session_version;
+  await pool.query(`INSERT INTO auth_sessions (id,user_id,token_hmac,kind,session_version,csrf_secret_hash,idle_expires_at,absolute_expires_at)
+    VALUES ($1,$2,$3,'admin',$5,$4,now() + interval '1 hour',now() + interval '2 hours')`,
+    [uuidv7(), userId, hmac(config.AUTH_TOKEN_HMAC_KEY, rawToken), hmac(config.AUTH_TOKEN_HMAC_KEY, csrfToken), version]);
+  return { cookie: `junde_admin_session=${rawToken}`, csrf: csrfToken };
 }
 
 async function seedInspector(pool, { username = "CleanupInspector", phone = "13900000000" } = {}) {
@@ -341,6 +355,50 @@ describe.sequential("campaign test-data cleanup (super_admin only)", () => {
     const scopeDenied = await get(app, `/api/admin/campaigns/${campaign.id}/cleanup-preview`, scopeSession);
     expect(scopeDenied.statusCode).toBe(403);
     expect(scopeDenied.json().error.code).toBe("SCOPE_FORBIDDEN");
+    expect((await pool.query("SELECT count(*)::int n FROM audit_campaigns")).rows[0].n).toBe(1);
+    expect((await pool.query("SELECT count(*)::int n FROM audit_assignments")).rows[0].n).toBe(1);
+    await app.close();
+  });
+
+  test("accepts a super_admin who also holds the inspector role for preview and cleanup", async () => {
+    const admin = await seedAdmin(pool, { roles: ["super_admin", "inspector"], username: "MultiRoleAdmin", phone: "13600000003" });
+    const { inspectorId } = await seedInspector(pool);
+    const { districtId } = await seedRegion(pool);
+    const store = await seedStore(pool, districtId);
+    const { versionId } = await seedVersion(pool, admin.adminId);
+    const campaign = await seedCampaign(pool, admin.adminId, store.id);
+    await seedAssignment(pool, admin.adminId, campaign.id, inspectorId, versionId);
+    const app = buildApp({ config, pool, logger: false, providers });
+    const session = await seedAdminSession(pool, admin.adminId);
+
+    const preview = await get(app, `/api/admin/campaigns/${campaign.id}/cleanup-preview`, session);
+    expect(preview.statusCode, preview.body).toBe(200);
+    expect(preview.json().cleanupAllowed).toBe(true);
+    const cleanup = await post(app, `/api/admin/campaigns/${campaign.id}/cleanup`, session, { revision: campaign.revision, confirmName: "清理测试任务" });
+    expect(cleanup.statusCode, cleanup.body).toBe(200);
+    expect(cleanup.json()).toMatchObject({ deleted: true, counts: { assignments: 1 } });
+    expect((await pool.query("SELECT count(*)::int n FROM audit_campaigns")).rows[0].n).toBe(0);
+    await app.close();
+  });
+
+  test("requires full scope for cleanup exactly like preview even when the store is inside the admin's region", async () => {
+    const { districtId } = await seedRegion(pool);
+    const scopedSuper = await seedAdmin(pool, { username: "DistrictScopedSuper", phone: "13600000004", scope: "region", scopeRegionId: districtId });
+    const { inspectorId } = await seedInspector(pool);
+    const store = await seedStore(pool, districtId);
+    const { versionId, questionId } = await seedVersion(pool, scopedSuper.adminId);
+    const campaign = await seedCampaign(pool, scopedSuper.adminId, store.id);
+    const assignment = await seedAssignment(pool, scopedSuper.adminId, campaign.id, inspectorId, versionId);
+    await seedUnsubmittedAttempt(pool, { adminId: scopedSuper.adminId, assignmentId: assignment.id, inspectorId, versionId, questionId });
+    const app = buildApp({ config, pool, logger: false, providers });
+    const session = await adminLogin(app, scopedSuper.username);
+
+    const preview = await get(app, `/api/admin/campaigns/${campaign.id}/cleanup-preview`, session);
+    expect(preview.statusCode).toBe(403);
+    expect(preview.json().error.code).toBe("SCOPE_FORBIDDEN");
+    const cleanup = await post(app, `/api/admin/campaigns/${campaign.id}/cleanup`, session, { revision: campaign.revision, confirmName: "清理测试任务" });
+    expect(cleanup.statusCode, cleanup.body).toBe(403);
+    expect(cleanup.json().error.code).toBe("SCOPE_FORBIDDEN");
     expect((await pool.query("SELECT count(*)::int n FROM audit_campaigns")).rows[0].n).toBe(1);
     expect((await pool.query("SELECT count(*)::int n FROM audit_assignments")).rows[0].n).toBe(1);
     await app.close();

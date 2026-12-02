@@ -324,4 +324,29 @@ describe.sequential("assignment extend dual window", () => {
     expect(audit.rows[0].data_json).toMatchObject({ dueAt: newDueAt, questionnaireDeadlineAt: null, recoveredFromOverdue: false });
     await app.close();
   });
+
+  test("rejects an extension whose effective due time would exceed the effective questionnaire deadline", async () => {
+    const world = await seedWorld();
+    const app = buildApp({ config, pool, logger: false, providers });
+    const admin = await adminHeaders(app);
+    const headers = { cookie: admin.cookie, csrf: admin.csrf };
+    // 执行窗口 4h、问卷截止 3h（父子任务截止 4h，创建后再把指派的问卷截止单独拨到 3h），且已开始。
+    const dueAt = iso(4 * 60 * MIN);
+    const questionnaireDeadlineAt = iso(3 * 60 * MIN);
+    const created = await createPublishedAssignment(app, headers, world, { startsAt: iso(-20 * MIN), dueAt, questionnaireDeadlineAt: iso(4 * 60 * MIN) });
+    await pool.query("UPDATE audit_assignments SET status='in_progress',started_at=now(),questionnaire_deadline_at=$2 WHERE id=$1", [created.assignmentId, questionnaireDeadlineAt]);
+    const revision = Number((await assignmentRow(created.assignmentId)).revision);
+    // 只延执行截止到 3.5h：超过既有问卷截止 3h。
+    const dueCrossing = await extendAssignment(app, headers, created.assignmentId, { dueAt: iso(3.5 * 60 * MIN), revision, reason: "只延执行窗口" });
+    expect(dueCrossing.statusCode).toBe(422);
+    expect(dueCrossing.json().error.code).toBe("ASSIGNMENT_EXTENSION_INVALID");
+    // 只延问卷截止到 2h：早于既有执行截止 4h。
+    const deadlineCrossing = await extendAssignment(app, headers, created.assignmentId, { questionnaireDeadlineAt: iso(2 * 60 * MIN), revision, reason: "只延问卷截止" });
+    expect(deadlineCrossing.statusCode).toBe(422);
+    expect(deadlineCrossing.json().error.code).toBe("ASSIGNMENT_EXTENSION_INVALID");
+    const after = await assignmentRow(created.assignmentId);
+    expect(new Date(after.due_at).toISOString()).toBe(dueAt);
+    expect(new Date(after.questionnaire_deadline_at).toISOString()).toBe(questionnaireDeadlineAt);
+    await app.close();
+  });
 });

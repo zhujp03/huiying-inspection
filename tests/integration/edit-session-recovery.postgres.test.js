@@ -215,4 +215,32 @@ describe.sequential("edit session recovery", () => {
     expect(Number((await pool.query("SELECT count(*)::int count FROM object_cleanup_jobs WHERE attachment_id=$1", [staged.attachmentId])).rows[0].count)).toBe(1);
     await app.close();
   });
+
+  test("existing open sessions reject PATCH/confirm/cancel once the assignment is overdue or cancelled", async () => {
+    const world = await seedWorld(pool);
+    const app = buildApp({ config, pool, logger: false, providers, storage });
+    const { inspectorHeaders, attemptId } = await inspectorAttempt(app, world.assignmentId);
+    const created = await createEditSession(app, { attemptId, questionId: world.questionId, headers: inspectorHeaders, baseAnswerRevision: 0 });
+    expect(created.statusCode, created.body).toBe(200);
+    const editSessionId = created.json().id;
+    const sessionUrl = `/api/questionnaires/secret/drafts/${attemptId}/questions/${world.questionId}/edit-sessions/${editSessionId}`;
+    const assertRejected = async (label) => {
+      const revision = Number((await pool.query("SELECT revision FROM survey_attempts WHERE id=$1", [attemptId])).rows[0].revision);
+      const patched = await app.inject({ method: "PATCH", url: sessionUrl, headers: inspectorHeaders, payload: { draftIssueRemark: "任务已失效", revision } });
+      expect(patched.statusCode, `${label} PATCH ${patched.body}`).toBe(409);
+      expect(patched.json().error.code).toBe("QUESTIONNAIRE_LOCKED");
+      const confirmed = await app.inject({ method: "POST", url: `${sessionUrl}/confirm`, headers: inspectorHeaders, payload: { answer: "unscored", revision } });
+      expect(confirmed.statusCode, `${label} confirm ${confirmed.body}`).toBe(409);
+      expect(confirmed.json().error.code).toBe("QUESTIONNAIRE_LOCKED");
+      const cancelled = await app.inject({ method: "POST", url: `${sessionUrl}/cancel`, headers: inspectorHeaders });
+      expect(cancelled.statusCode, `${label} cancel ${cancelled.body}`).toBe(409);
+      expect(cancelled.json().error.code).toBe("QUESTIONNAIRE_LOCKED");
+      expect((await pool.query("SELECT status FROM question_answer_edit_sessions WHERE id=$1", [editSessionId])).rows[0].status).toBe("open");
+    };
+    await pool.query("UPDATE audit_assignments SET status='overdue',revision=revision+1,updated_at=now() WHERE id=$1", [world.assignmentId]);
+    await assertRejected("overdue");
+    await pool.query("UPDATE audit_assignments SET status='cancelled',cancelled_at=now(),cancelled_by=$2,cancel_reason='测试取消',revision=revision+1,updated_at=now() WHERE id=$1", [world.assignmentId, world.inspectorId]);
+    await assertRejected("cancelled");
+    await app.close();
+  });
 });

@@ -24,16 +24,21 @@ const dishImpactFor = async (db, attemptId, attachmentId) => {
   };
 };
 
-const attachmentView = async (cos, attachment, db) => {
-  const ready = attachment.status === "ready";
-  const preview = ready ? await cos.createPreviewUrl(attachment.storage_key) : null;
-  const impact = attachment.status === "deleted" ? { dishImpact: "none", appliedDishCount: 0 } : await dishImpactFor(db, attachment.attempt_id, attachment.id);
-  return {
-    id: attachment.id, displayOrder: Number(attachment.display_order), previewUrl: preview?.url || null, status: attachment.status,
-    progressPercent: ready ? 100 : 0, failureKind: attachment.failure_code || null, canRetry: attachment.status === "failed",
-    canDelete: attachment.status !== "deleted", ...impact,
-  };
-};
+const previewOptions = (row) => ({ ...(row.storage_version_id ? { versionId: row.storage_version_id } : {}), ...(row.declared_content_type ? { contentType: row.declared_content_type } : {}) });
+// 附件视图拆两段：行锁内只组纯数据（previewUrl 留空 + 待签 key），预览签名统一在事务提交后
+// 执行——持 DB 行锁等外部存储签名会把网络往返压进事务，拖长锁等待。
+const attachmentSnapshot = async (db, attachment) => ({
+  previewKey: attachment.status === "ready" ? attachment.storage_key : null,
+  previewOptions: previewOptions(attachment),
+  view: {
+    id: attachment.id, displayOrder: Number(attachment.display_order), previewUrl: null, status: attachment.status,
+    progressPercent: attachment.status === "ready" ? 100 : 0, failureKind: attachment.failure_code || null, canRetry: attachment.status === "failed",
+    canDelete: attachment.status !== "deleted",
+    ...(attachment.status === "deleted" ? { dishImpact: "none", appliedDishCount: 0 } : await dishImpactFor(db, attachment.attempt_id, attachment.id)),
+  },
+});
+const signedAttachment = async (cos, snapshot) => ({ ...snapshot.view, previewUrl: snapshot.previewKey ? (await cos.createPreviewUrl(snapshot.previewKey, snapshot.previewOptions)).url : null });
+const attachmentView = async (cos, attachment, db) => signedAttachment(cos, await attachmentSnapshot(db, attachment));
 
 const dishView = (dish) => ({
   id: dish.id, requirementId: dish.requirement_id, plannedName: dish.planned_name, actualName: dish.actual_name,
@@ -71,10 +76,15 @@ export function registerBatch4Routes(app, { pool, cos, config }) {
   const editable = (attempt) => {
     if (attempt.status !== "draft" || attempt.assignment_status !== "in_progress") throw app.jundeAuth.businessError("QUESTIONNAIRE_LOCKED", "当前问卷不能修改", 409);
   };
-  const receiptItems = async (client, attemptId) => {
-    const rows = await client.query("SELECT * FROM receipt_attachments WHERE attempt_id=$1 AND status<>'deleted' ORDER BY display_order", [attemptId]);
-    return Promise.all(rows.rows.map((row) => attachmentView(cos, row, client)));
-  };
+  const receiptRows = (client, attemptId) => client.query("SELECT * FROM receipt_attachments WHERE attempt_id=$1 AND status<>'deleted' ORDER BY display_order", [attemptId]);
+  const receiptItems = async (client, attemptId) => Promise.all((await receiptRows(client, attemptId)).rows.map((row) => attachmentView(cos, row, client)));
+  const receiptSnapshots = async (client, attemptId) => Promise.all((await receiptRows(client, attemptId)).rows.map((row) => attachmentSnapshot(client, row)));
+  // 小票对象清理入队（worker 提交后异步删文件）。attachment_id 唯一（行从不删除），因此必须 upsert：
+  // 同一附件 failed 复位（key1 入队）后再软删时 key2 会被 DO NOTHING 静默吞掉、真实对象永久泄漏；
+  // 重新排队让任务始终指向当前 storage_key。running 行由 worker 持有租约，绝不覆盖。
+  const enqueueReceiptCleanup = async (client, attachment) => client.query(`INSERT INTO object_cleanup_jobs (id,attachment_id,storage_key,status) VALUES ($1,$2,$3,'queued')
+    ON CONFLICT (attachment_id) DO UPDATE SET storage_key=EXCLUDED.storage_key,status='queued',next_attempt_at=now(),completed_at=NULL,locked_by=NULL,lease_expires_at=NULL,updated_at=now()
+    WHERE object_cleanup_jobs.status IN ('queued','succeeded','retryable_failed')`, [uuidv7(), attachment.id, attachment.storage_key]);
   const ownedJob = async (client, attemptId, jobId, userId, lock = false) => {
     const result = await client.query(`SELECT job.* FROM receipt_ocr_jobs job JOIN survey_attempts sa ON sa.id=job.attempt_id
       JOIN audit_assignments assignment ON assignment.id=sa.assignment_id WHERE job.id=$1 AND job.attempt_id=$2 AND assignment.inspector_id=$3${lock ? " FOR UPDATE OF job" : ""}`, [jobId, attemptId, userId]);
@@ -117,10 +127,20 @@ export function registerBatch4Routes(app, { pool, cos, config }) {
         // 已删行绝不复活：同 clientFileId 的过期重放按明确业务冲突拒绝（历史行零改动）。
         if (attachment.status === "deleted") throw app.jundeAuth.businessError("RECEIPT_DELETED", "该图片已被删除，请重新选择上传", 409);
         if (attachment.original_file_name !== body.fileMeta.fileName || attachment.declared_content_type !== body.fileMeta.mimeType || Number(attachment.declared_size_bytes) !== body.fileMeta.sizeBytes) throw app.jundeAuth.businessError("RECEIPT_UPLOAD_CONFLICT", "同一文件标识的上传内容不一致", 409);
+        // 已校验落位的行绝不再发可写凭据（重放直传会覆盖已校验对象）；客户端据 409 直接采纳既有附件。
+        if (attachment.status === "ready") throw app.jundeAuth.businessError("RECEIPT_ALREADY_UPLOADED", "该小票已上传，无需重复上传", 409);
+        if (attachment.status === "uploading" && attachment.verification_lease_expires_at && new Date(attachment.verification_lease_expires_at) > new Date()) {
+          // 服务端 verify 正持有租约：重签可写目标会让重试直传覆盖正在校验的对象，客户端只应重放 complete。
+          throw app.jundeAuth.businessError("RECEIPT_UPLOAD_IN_PROGRESS", "该小票正在确认上传，请稍候", 409, { retryable: true });
+        }
         if (attachment.status === "failed") {
-          // 失败行是唯一可重试恢复路径（同 clientFileId 重传）：复位 uploading 并清失败/校验残留，
-          // 重签凭据；id/storage_key/元数据与 sha256 校验逻辑不变（语义同闪光点 init 的 failed 复位）。
-          const revived = await client.query("UPDATE receipt_attachments SET status='uploading',failure_code=NULL,verification_locked_by=NULL,verification_lease_expires_at=NULL,updated_at=now() WHERE id=$1 RETURNING *", [attachment.id]);
+          // 失败行是唯一可重试恢复路径（同 clientFileId 重传）：轮换 storage_key/upload_nonce 后重签——
+          // 同 key 重传在本地形态会撞写一次性的 fs.link 占位（409），COS 形态则可能覆盖旧对象；
+          // 旧对象入清理队列，复位清空失败/校验残留（语义同闪光点 init 的 failed 复位）。
+          await enqueueReceiptCleanup(client, attachment);
+          const revived = await client.query(`UPDATE receipt_attachments SET status='uploading',failure_code=NULL,verification_locked_by=NULL,verification_lease_expires_at=NULL,
+            storage_key=$2,upload_nonce=$3,updated_at=now() WHERE id=$1 RETURNING *`,
+          [attachment.id, `attempts/${attemptId}/receipts/${uuidv7()}/${cos.newObjectSuffix()}`, uuidv7()]);
           attachment = revived.rows[0];
         }
       } else {
@@ -139,13 +159,13 @@ export function registerBatch4Routes(app, { pool, cos, config }) {
       }
       const target = cos.createPostTarget({ key: attachment.storage_key, sizeBytes: Number(attachment.declared_size_bytes), uploadNonce: attachment.upload_nonce, contentType: attachment.declared_content_type });
       await client.query("UPDATE receipt_attachments SET upload_target_expires_at=$2,updated_at=now() WHERE id=$1", [attachment.id, target.expiresAt]);
-      return { statusCode: replay ? 200 : 201, body: { attachment: await attachmentView(cos, attachment, client), uploadTarget: target, revision } };
+      return { statusCode: replay ? 200 : 201, snapshot: await attachmentSnapshot(client, attachment), uploadTarget: target, revision };
       });
     } catch (error) {
       if (error?.code === "23505") throw app.jundeAuth.businessError("RECEIPT_UPLOAD_CONFLICT", "同一文件标识的上传内容不一致", 409);
       throw error;
     }
-    return reply.code(initialized.statusCode).send(initialized.body);
+    return reply.code(initialized.statusCode).send({ attachment: await signedAttachment(cos, initialized.snapshot), uploadTarget: initialized.uploadTarget, revision: initialized.revision });
   });
 
   app.post("/api/questionnaires/secret/drafts/:id/receipt-attachments/:attachmentId/complete", async (request, reply) => {
@@ -162,11 +182,12 @@ export function registerBatch4Routes(app, { pool, cos, config }) {
       if (!attachment || attachment.client_file_id !== body.fileMeta.clientFileId || attachment.status === "deleted") throw app.jundeAuth.businessError("RECEIPT_NOT_FOUND", "消费小票不存在", 404);
       if (attachment.status === "ready") return { ready: true, attachment };
       if (attachment.status !== "uploading" || attachment.declared_content_type !== body.fileMeta.mimeType || Number(attachment.declared_size_bytes) !== body.fileMeta.sizeBytes) throw app.jundeAuth.businessError("RECEIPT_FILE_INVALID", "消费小票内容不一致", 422);
-      if (attachment.verification_lease_expires_at && new Date(attachment.verification_lease_expires_at) > new Date()) return { pending: true };
+      if (attachment.verification_lease_expires_at && new Date(attachment.verification_lease_expires_at) > new Date()) return { pending: true, attachment };
       await client.query("UPDATE receipt_attachments SET verification_locked_by=$2,verification_lease_expires_at=now()+INTERVAL '60 seconds',updated_at=now() WHERE id=$1", [attachmentId, leaseOwner]);
       return { attachment };
     });
     if (reservation.ready) return { attachment: await attachmentView(cos, reservation.attachment, pool), revision: body.revision };
+    // 并发校验中：确认既有附件状态并 202（此前漏带 attachment 导致读取 undefined 的 500）。
     if (reservation.pending) return reply.header("Retry-After", "1").code(202).send({ attachment: await attachmentView(cos, reservation.attachment, pool), revision: body.revision });
     let verified;
     try { verified = await cos.verifyObject({ key: reservation.attachment.storage_key, uploadNonce: reservation.attachment.upload_nonce, expectedSizeBytes: Number(reservation.attachment.declared_size_bytes), type: "image", declaredContentType: reservation.attachment.declared_content_type }); }
@@ -175,22 +196,30 @@ export function registerBatch4Routes(app, { pool, cos, config }) {
       if (error.statusCode) throw error;
       throw app.jundeAuth.businessError("RECEIPT_FILE_INVALID", "消费小票校验失败，请重新上传", 422);
     }
-    return app.jundeAuth.transaction(async (client) => {
-      const attempt = await lockedAttempt(client, attemptId, session.user_id); editable(attempt);
-      const found = await client.query("SELECT * FROM receipt_attachments WHERE id=$1 AND attempt_id=$2 FOR UPDATE", [attachmentId, attemptId]);
-      const attachment = found.rows[0];
-      if (!attachment || attachment.verification_locked_by !== leaseOwner || attachment.status !== "uploading") throw app.jundeAuth.businessError("RECEIPT_VERIFY_STALE", "消费小票校验已失效，请重新上传", 409);
-      if (verified.sha256.toLowerCase() !== body.fileMeta.sha256.toLowerCase()) throw app.jundeAuth.businessError("RECEIPT_HASH_MISMATCH", "消费小票校验和不匹配", 422);
-      try {
-        const finalized = await client.query("UPDATE receipt_attachments SET status='ready',mime_type=$2,size_bytes=$3,sha256=$4,storage_version_id=$5,verified_at=now(),verification_locked_by=NULL,verification_lease_expires_at=NULL,updated_at=now() WHERE id=$1 RETURNING *", [attachmentId, verified.mimeType, verified.sizeBytes, verified.sha256.toLowerCase(), verified.storageVersionId]);
-        const revision = Number((await client.query("UPDATE survey_attempts SET revision=revision+1,last_saved_at=now() WHERE id=$1 RETURNING revision", [attemptId])).rows[0].revision);
-        await writeAudit(client, session, "receipt_uploaded", "assignment", attempt.assignment_id, { attemptId, attachmentId, sizeBytes: verified.sizeBytes });
-        return { attachment: await attachmentView(cos, finalized.rows[0], client), revision };
-      } catch (error) {
-        if (error.code === "23505") throw app.jundeAuth.businessError("RECEIPT_DUPLICATE", "该消费小票已上传", 409);
-        throw error;
-      }
-    });
+    try {
+      const finalized = await app.jundeAuth.transaction(async (client) => {
+        const attempt = await lockedAttempt(client, attemptId, session.user_id); editable(attempt);
+        const found = await client.query("SELECT * FROM receipt_attachments WHERE id=$1 AND attempt_id=$2 FOR UPDATE", [attachmentId, attemptId]);
+        const attachment = found.rows[0];
+        if (!attachment || attachment.verification_locked_by !== leaseOwner || attachment.status !== "uploading") throw app.jundeAuth.businessError("RECEIPT_VERIFY_STALE", "消费小票校验已失效，请重新上传", 409);
+        if (verified.sha256.toLowerCase() !== body.fileMeta.sha256.toLowerCase()) throw app.jundeAuth.businessError("RECEIPT_HASH_MISMATCH", "消费小票校验和不匹配", 422);
+        try {
+          const ready = await client.query("UPDATE receipt_attachments SET status='ready',mime_type=$2,size_bytes=$3,sha256=$4,storage_version_id=$5,verified_at=now(),verification_locked_by=NULL,verification_lease_expires_at=NULL,updated_at=now() WHERE id=$1 RETURNING *", [attachmentId, verified.mimeType, verified.sizeBytes, verified.sha256.toLowerCase(), verified.storageVersionId]);
+          const revision = Number((await client.query("UPDATE survey_attempts SET revision=revision+1,last_saved_at=now() WHERE id=$1 RETURNING revision", [attemptId])).rows[0].revision);
+          await writeAudit(client, session, "receipt_uploaded", "assignment", attempt.assignment_id, { attemptId, attachmentId, sizeBytes: verified.sizeBytes });
+          return { snapshot: await attachmentSnapshot(client, ready.rows[0]), revision };
+        } catch (error) {
+          if (error.code === "23505") throw app.jundeAuth.businessError("RECEIPT_DUPLICATE", "该消费小票已上传", 409);
+          throw error;
+        }
+      });
+      return { attachment: await signedAttachment(cos, finalized.snapshot), revision: finalized.revision };
+    } catch (error) {
+      // 阶段 3 任何失败（哈希不匹配/唯一冲突/落库异常）都在独立事务里释放本请求的 60 秒租约：
+      // 主事务回滚不会带走租约释放，悬空租约会让同一附件在窗口内持续 202。
+      await app.jundeAuth.transaction((client) => client.query("UPDATE receipt_attachments SET verification_locked_by=NULL,verification_lease_expires_at=NULL,updated_at=now() WHERE id=$1 AND verification_locked_by=$2", [attachmentId, leaseOwner])).catch(() => {});
+      throw error;
+    }
   });
 
   app.delete("/api/questionnaires/secret/drafts/:id/receipt-attachments/:attachmentId", async (request) => {
@@ -198,11 +227,13 @@ export function registerBatch4Routes(app, { pool, cos, config }) {
     const attemptId = SecureUuidSchema.parse(request.params.id);
     const attachmentId = SecureUuidSchema.parse(request.params.attachmentId);
     const body = ReceiptDeleteRequestSchema.parse(request.body);
-    return app.jundeAuth.transaction(async (client) => {
+    const result = await app.jundeAuth.transaction(async (client) => {
       const attempt = await lockedAttempt(client, attemptId, session.user_id); editable(attempt);
       if (Number(attempt.revision) !== body.revision) throw app.jundeAuth.businessError("REVISION_CONFLICT", "内容已更新，请刷新后重试", 409);
       const deleted = await client.query("UPDATE receipt_attachments SET status='deleted',deleted_at=now(),updated_at=now() WHERE id=$1 AND attempt_id=$2 AND status<>'deleted' RETURNING *", [attachmentId, attemptId]);
       if (!deleted.rows[0]) throw app.jundeAuth.businessError("RECEIPT_NOT_FOUND", "消费小票不存在", 404);
+      // 软删行释放槽位，但对象仍在存储里：入清理队列（worker 提交后异步删文件），避免永久泄漏。
+      await enqueueReceiptCleanup(client, deleted.rows[0]);
       // dishHandling=remove_unmodified_ocr_rows：删除本小票 OCR 带入且未被人工修改的额外菜品行；
       // 菜品要求行与已人工修改的行一律保留（dishImpact 为 protected_rows/mixed 时前端不会提供该选项）。
       let removedDishCount = 0;
@@ -220,8 +251,9 @@ export function registerBatch4Routes(app, { pool, cos, config }) {
       const revision = Number((await client.query("UPDATE survey_attempts SET revision=revision+1,last_saved_at=now() WHERE id=$1 RETURNING revision", [attemptId])).rows[0].revision);
       await writeAudit(client, session, "receipt_removed", "assignment", attempt.assignment_id, { attemptId, attachmentId, dishHandling: body.dishHandling, removedDishCount });
       const dishes = await client.query("SELECT * FROM dish_records WHERE attempt_id=$1 ORDER BY sort_order,id", [attemptId]);
-      return { items: await receiptItems(client, attemptId), dishes: dishes.rows.map(dishView), revision };
+      return { snapshots: await receiptSnapshots(client, attemptId), dishes: dishes.rows.map(dishView), revision };
     });
+    return { items: await Promise.all(result.snapshots.map((snapshot) => signedAttachment(cos, snapshot))), dishes: result.dishes, revision: result.revision };
   });
 
   app.post("/api/questionnaires/secret/drafts/:id/receipt-ocr-jobs", async (request, reply) => {
@@ -246,7 +278,21 @@ export function registerBatch4Routes(app, { pool, cos, config }) {
       if (attachments.rows.length !== attachmentIds.length) throw app.jundeAuth.businessError("OCR_INPUT_INVALID", "请选择已完成上传的消费小票", 422);
       const inputHash = hash({ attachments: attachments.rows.map((item) => ({ id: item.id, sha256: item.sha256 })), provider: ocrProviderLabel, model: ocrModelVersion, parser: ocrParserVersion });
       const sameInput = await client.query("SELECT * FROM receipt_ocr_jobs WHERE attempt_id=$1 AND input_hash=$2 FOR UPDATE", [attemptId, inputHash]);
-      if (sameInput.rows[0]) return { job: await readJob(client, sameInput.rows[0]), created: false };
+      if (sameInput.rows[0]) {
+        const previous = sameInput.rows[0];
+        // 同图同任务命中已完成结果：维持既有幂等去重（不重复识别、不重复计费）。
+        if (!["failed", "cancelled"].includes(previous.status)) return { job: await readJob(client, previous), created: false };
+        // failed/cancelled 仍占据 (attempt_id,input_hash) 唯一槽：清掉上次残留的识别行，
+        // 把原任务重置为可领取并换用本次请求的幂等键——否则同图重试会被输入哈希永久锁死。
+        // 候选删除跳过仍被菜品行引用的行（RESTRICT 外键；已 applied 的候选本就不会参与新的 apply）。
+        await client.query(`DELETE FROM receipt_ocr_candidates c WHERE c.job_id=$1
+          AND NOT EXISTS (SELECT 1 FROM dish_records d WHERE d.receipt_ocr_candidate_id = c.id)`, [previous.id]);
+        await client.query("DELETE FROM receipt_ocr_lines WHERE job_id=$1", [previous.id]);
+        const requeued = await client.query(`UPDATE receipt_ocr_jobs SET status='queued',attempt_count=0,next_attempt_at=now(),completed_at=NULL,
+          locked_by=NULL,locked_at=NULL,lease_expires_at=NULL,heartbeat_at=NULL,started_at=NULL,cancellation_requested_at=NULL,failure_code=NULL,failure_detail_redacted=NULL,
+          request_idempotency_key=$2,request_hash=$3 WHERE id=$1 RETURNING *`, [previous.id, SecureUuidSchema.parse(body.idempotencyKey), requestHash]);
+        return { job: await readJob(client, requeued.rows[0]), created: false };
+      }
       // 有界队列：排队+处理中超过上限时拒绝新任务，返回可重试 503，不无限堆积。
       const queueDepth = await client.query("SELECT count(*)::int count FROM receipt_ocr_jobs WHERE status IN ('queued','processing')");
       if (queueDepth.rows[0].count >= (config.OCR_MAX_QUEUED_JOBS || 500)) throw app.jundeAuth.businessError("OCR_QUEUE_FULL", "小票识别任务较多，请稍后重试", 503, { retryable: true });
@@ -282,6 +328,13 @@ export function registerBatch4Routes(app, { pool, cos, config }) {
         const dishes = await client.query("SELECT * FROM dish_records WHERE attempt_id=$1 ORDER BY sort_order,id", [attemptId]);
         return { job: await readJob(client, job), dishes: dishes.rows.map(dishView), revision: Number(replay.rows[0].result_revision) };
       }
+      // 同一 jobId 只能应用一次（UNIQUE(attempt_id,job_id)）：换幂等键的重放按已应用幂等成功返回，
+      // 绝不因重复 INSERT 撞 23505 裸 500。
+      const applied = await client.query("SELECT * FROM receipt_ocr_applications WHERE attempt_id=$1 AND job_id=$2", [attemptId, jobId]);
+      if (applied.rows[0]) {
+        const dishes = await client.query("SELECT * FROM dish_records WHERE attempt_id=$1 ORDER BY sort_order,id", [attemptId]);
+        return { job: await readJob(client, job), dishes: dishes.rows.map(dishView), revision: Number(applied.rows[0].result_revision) };
+      }
       if (!['succeeded','partial'].includes(job.status)) throw app.jundeAuth.businessError("OCR_JOB_NOT_READY", "识别尚未完成", 409);
       if (Number(attempt.revision) !== body.revision) throw app.jundeAuth.businessError("REVISION_CONFLICT", "内容已更新，请刷新后重试", 409);
       const candidates = await client.query("SELECT * FROM receipt_ocr_candidates WHERE job_id=$1 AND status='proposed' ORDER BY sort_order,id FOR UPDATE", [jobId]);
@@ -291,6 +344,11 @@ export function registerBatch4Routes(app, { pool, cos, config }) {
       for (const candidate of candidates.rows) {
         const required = byPlannedName.get(candidate.normalized_name.toLocaleLowerCase('zh-CN'));
         const review = [...new Set([...(candidate.quantity ? [] : ['quantity']), ...(candidate.unit_price_cents === null ? ['unitPriceCents'] : []), ...(candidate.line_total_cents === null ? ['lineTotalCents'] : [])])];
+        // 人工改过的必点菜以用户编辑为准，OCR 绝不覆盖；候选同样标记 applied，避免重复重放再落库。
+        if (required?.manually_modified) {
+          await client.query("UPDATE receipt_ocr_candidates SET status='applied' WHERE id=$1", [candidate.id]);
+          continue;
+        }
         if (required) await client.query(`UPDATE dish_records SET actual_name=$2,quantity=$3,unit_price_cents=$4,line_total_cents=$5,fulfillment_status='ordered',source='ocr',receipt_ocr_candidate_id=$6,manually_modified=false,price_derived=false,review_fields=$7,updated_at=now() WHERE id=$1`, [required.id, candidate.normalized_name, candidate.quantity || required.planned_quantity, candidate.unit_price_cents, candidate.line_total_cents, candidate.id, JSON.stringify(review)]);
         else await client.query(`INSERT INTO dish_records (id,attempt_id,assignment_id,sort_order,actual_name,quantity,unit_price_cents,line_total_cents,fulfillment_status,fully_satisfied,source,receipt_ocr_candidate_id,review_fields)
           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'extra',false,'ocr',$9,$10)`, [uuidv7(), attemptId, attempt.assignment_id, sortOrder++, candidate.normalized_name, candidate.quantity || 1, candidate.unit_price_cents, candidate.line_total_cents, candidate.id, JSON.stringify(review)]);
@@ -313,7 +371,16 @@ export function registerBatch4Routes(app, { pool, cos, config }) {
       if (Number(attempt.revision) !== body.revision) throw app.jundeAuth.businessError("REVISION_CONFLICT", "内容已更新，请刷新后重试", 409);
       const current = await client.query("SELECT * FROM dish_records WHERE attempt_id=$1 ORDER BY sort_order,id FOR UPDATE", [attemptId]);
       const existing = new Map(current.rows.map((row) => [row.id, row]));
-      const inputIds = new Set(body.dishes.map((dish) => SecureUuidSchema.parse(dish.id)));
+      const inputIdList = body.dishes.map((dish) => SecureUuidSchema.parse(dish.id));
+      // 重复 ID 会让插入撞主键（23505 裸 500）：先按请求内重复 → 422 拒绝。
+      if (new Set(inputIdList).size !== inputIdList.length) throw app.jundeAuth.businessError("DISH_INVALID", "菜品记录重复，请刷新后重试", 422);
+      // 跨尝试/他人行同理会撞主键：落库前显式识别为冲突（409），绝不暴露数据库唯一约束错误。
+      const foreignIds = inputIdList.filter((id) => !existing.has(id));
+      if (foreignIds.length) {
+        const taken = await client.query("SELECT id FROM dish_records WHERE id = ANY($1::uuid[])", [foreignIds]);
+        if (taken.rows.length) throw app.jundeAuth.businessError("DISH_SNAPSHOT_CONFLICT", "菜品记录不属于当前问卷，请刷新后重试", 409);
+      }
+      const inputIds = new Set(inputIdList);
       const missingRequired = current.rows.filter((row) => row.requirement_id && !inputIds.has(row.id));
       if (missingRequired.length) throw app.jundeAuth.businessError("DISH_REQUIREMENT_MISSING", "必点菜品记录不能删除", 422);
       const errors = body.dishes.flatMap((dish, index) => {
@@ -326,7 +393,12 @@ export function registerBatch4Routes(app, { pool, cos, config }) {
         const row = existing.get(dish.id);
         if (row) {
           if (dish.requirementId !== row.requirement_id || dish.plannedName !== row.planned_name) throw app.jundeAuth.businessError("DISH_SNAPSHOT_CONFLICT", "菜品要求已更新，请刷新后重试", 409);
-          await client.query(`UPDATE dish_records SET actual_name=$2,quantity=$3,unit_price_cents=$4,line_total_cents=$5,fulfillment_status=$6,substitution_reason=$7,unavailable_reason=$8,evaluation=$9,fully_satisfied=$10,source='manual',manually_modified=manually_modified OR $11,price_derived=$12,review_fields=$13,updated_at=now() WHERE id=$1`, [row.id, dish.actualName, dish.quantity, dish.unitPriceCents, dish.lineTotalCents, dish.fulfillmentStatus, dish.substitutionReason || null, dish.unavailableReason || null, dish.evaluation, dish.fullySatisfied, row.source === "ocr" || dish.manuallyModified, dish.priceDerived, JSON.stringify(dish.reviewFields)]);
+          // 仅当字段实际变化才标记人工修改（回放/未改动的保存不清空也不伪造人工标记）；
+          // source 保留原值（ocr 行仍带 ocr，删小票的连带清理判定依赖它）。
+          const changed = [dish.actualName, dish.quantity, dish.unitPriceCents, dish.lineTotalCents, dish.fulfillmentStatus, dish.substitutionReason || null, dish.unavailableReason || null, dish.evaluation, dish.fullySatisfied, dish.priceDerived]
+            .some((value, index) => (value ?? null) !== ([row.actual_name, row.quantity, row.unit_price_cents, row.line_total_cents, row.fulfillment_status, row.substitution_reason, row.unavailable_reason, row.evaluation, row.fully_satisfied, row.price_derived][index] ?? null))
+            || JSON.stringify(dish.reviewFields || []) !== JSON.stringify(row.review_fields || []);
+          await client.query(`UPDATE dish_records SET actual_name=$2,quantity=$3,unit_price_cents=$4,line_total_cents=$5,fulfillment_status=$6,substitution_reason=$7,unavailable_reason=$8,evaluation=$9,fully_satisfied=$10,manually_modified=$11,price_derived=$12,review_fields=$13,updated_at=now() WHERE id=$1`, [row.id, dish.actualName, dish.quantity, dish.unitPriceCents, dish.lineTotalCents, dish.fulfillmentStatus, dish.substitutionReason || null, dish.unavailableReason || null, dish.evaluation, dish.fullySatisfied, row.manually_modified || changed, dish.priceDerived, JSON.stringify(dish.reviewFields)]);
         } else {
           if (dish.requirementId || dish.plannedName || dish.source !== "manual") throw app.jundeAuth.businessError("DISH_SNAPSHOT_CONFLICT", "新增菜品只能作为手工额外菜品", 422);
           await client.query(`INSERT INTO dish_records (id,attempt_id,assignment_id,sort_order,actual_name,quantity,unit_price_cents,line_total_cents,fulfillment_status,substitution_reason,unavailable_reason,evaluation,fully_satisfied,source,manually_modified,price_derived,review_fields)
@@ -359,19 +431,24 @@ export function registerBatch4Routes(app, { pool, cos, config }) {
     return found.rows[0];
   };
 
-  const highlightPhotoView = async (cos, photo) => ({
-    id: photo.id,
-    displayOrder: Number(photo.display_order),
-    previewUrl: photo.status === "ready" && photo.storage_key ? (await cos.createPreviewUrl(photo.storage_key)).url : null,
-    status: photo.status,
+  // 与附件视图同构：事务内只组数据，预览签名在 COMMIT 之后（不持行锁做外部存储调用）。
+  const highlightPhotoSnapshot = (photo) => ({
+    previewKey: photo.status === "ready" && photo.storage_key ? photo.storage_key : null,
+    previewOptions: previewOptions(photo),
+    view: { id: photo.id, displayOrder: Number(photo.display_order), previewUrl: null, status: photo.status },
   });
+  const signedHighlightPhoto = async (cos, snapshot) => ({ ...snapshot.view, previewUrl: snapshot.previewKey ? (await cos.createPreviewUrl(snapshot.previewKey, snapshot.previewOptions)).url : null });
+  const highlightPhotoView = async (cos, photo) => signedHighlightPhoto(cos, highlightPhotoSnapshot(photo));
 
-  // 事务内入队对象清理（worker 提交后异步删文件）；attachment_id 唯一约束天然去重。
+  // 事务内入队对象清理（worker 提交后异步删文件）；attachment_id 唯一且行从不删除，必须 upsert——
+  // 同一照片 failed 复位（旧 key 入队）后再删除时，任务行要改指向当前 storage_key，绝不吞掉新 key；
+  // running 行由 worker 持有租约，不覆盖。
   // 注意：同一事务 client 不允许并发查询，必须逐条顺序执行。
   const enqueuePhotoCleanup = async (client, photos) => {
     for (const photo of photos) {
       await client.query(`INSERT INTO object_cleanup_jobs (id,attachment_id,storage_key,status) VALUES ($1,$2,$3,'queued')
-        ON CONFLICT (attachment_id) DO NOTHING`, [uuidv7(), photo.id, photo.storage_key]);
+        ON CONFLICT (attachment_id) DO UPDATE SET storage_key=EXCLUDED.storage_key,status='queued',next_attempt_at=now(),completed_at=NULL,locked_by=NULL,lease_expires_at=NULL,updated_at=now()
+        WHERE object_cleanup_jobs.status IN ('queued','succeeded','retryable_failed')`, [uuidv7(), photo.id, photo.storage_key]);
     }
   };
 
@@ -475,17 +552,21 @@ export function registerBatch4Routes(app, { pool, cos, config }) {
         if (photo.original_file_name !== body.fileMeta.fileName || photo.declared_content_type !== body.fileMeta.mimeType || Number(photo.declared_size_bytes) !== body.fileMeta.sizeBytes) throw app.jundeAuth.businessError("HIGHLIGHT_UPLOAD_CONFLICT", "同一文件标识的上传内容不一致", 409);
         if (photo.status === "ready") {
           // ready 幂等重放：确认已有对象，绝不重发上传凭据覆盖已校验内容。
-          return { statusCode: 200, body: { photo: await highlightPhotoView(cos, photo), attachmentId: photo.id, uploadTarget: null, revision } };
+          return { statusCode: 200, snapshot: highlightPhotoSnapshot(photo), attachmentId: photo.id, uploadTarget: null, revision };
         }
         if (photo.status === "uploading" && photo.verification_lease_expires_at && new Date(photo.verification_lease_expires_at) > new Date()) {
           // 服务端 verify 正持有租约：绝不发新可写目标（防重试直传覆盖被校验对象）；
           // 客户端此时只应重放 complete。租约到期/清理后 init 自然恢复可签发。
-          throw app.jundeAuth.businessError("HIGHLIGHT_VERIFY_PENDING", "照片确认仍在进行，请稍候重试", 409, { retryable: true });
+          throw app.jundeAuth.businessError("HIGHLIGHT_PHOTO_UPLOAD_IN_PROGRESS", "照片确认仍在进行，请稍候重试", 409, { retryable: true });
         }
         if (photo.status === "failed") {
-          // verify 失败后的真正重试路径：复位租约与失败态，按原凭据重新签发。
-          await client.query("UPDATE other_record_highlight_photos SET status='uploading',failure_code=NULL,verification_locked_by=NULL,verification_lease_expires_at=NULL,updated_at=now() WHERE id=$1", [photo.id]);
-          photo = { ...photo, status: "uploading", failure_code: null };
+          // verify 失败后的真正重试路径：轮换 storage_key/upload_nonce（本地形态避免撞 fs.link 已存在、
+          // COS 形态避免覆盖旧对象），旧对象入清理队列，再按新凭据重签。
+          await enqueuePhotoCleanup(client, [photo]);
+          const revived = await client.query(`UPDATE other_record_highlight_photos SET status='uploading',failure_code=NULL,verification_locked_by=NULL,verification_lease_expires_at=NULL,
+            storage_key=$2,upload_nonce=$3,updated_at=now() WHERE id=$1 RETURNING *`,
+          [photo.id, `attempts/${attemptId}/highlight-photos/${uuidv7()}/${cos.newObjectSuffix()}`, uuidv7()]);
+          photo = revived.rows[0];
         }
       } else {
         if (revision !== body.revision) throw app.jundeAuth.businessError("REVISION_CONFLICT", "内容已更新，请刷新后重试", 409);
@@ -502,9 +583,9 @@ export function registerBatch4Routes(app, { pool, cos, config }) {
       const target = cos.createPostTarget({ key: photo.storage_key, sizeBytes: Number(photo.declared_size_bytes), uploadNonce: photo.upload_nonce, contentType: photo.declared_content_type });
       await client.query("UPDATE other_record_highlight_photos SET upload_target_expires_at=$2,updated_at=now() WHERE id=$1", [photo.id, target.expiresAt]);
       // attachmentId 与 photo.id 并存：前者对齐既有 assertUploadInit 断言（小程序生成契约），后者供视图直用。
-      return { statusCode: existing.rows[0] ? 200 : 201, body: { photo: await highlightPhotoView(cos, photo), attachmentId: photo.id, uploadTarget: target, revision } };
+      return { statusCode: existing.rows[0] ? 200 : 201, snapshot: highlightPhotoSnapshot(photo), attachmentId: photo.id, uploadTarget: target, revision };
     });
-    return reply.code(initialized.statusCode).send(initialized.body);
+    return reply.code(initialized.statusCode).send({ photo: await signedHighlightPhoto(cos, initialized.snapshot), attachmentId: initialized.attachmentId, uploadTarget: initialized.uploadTarget, revision: initialized.revision });
   });
 
   app.post("/api/questionnaires/secret/drafts/:id/highlights/:highlightId/photo-uploads/:attachmentId/complete", async (request, reply) => {
@@ -543,7 +624,7 @@ export function registerBatch4Routes(app, { pool, cos, config }) {
       throw app.jundeAuth.businessError("HIGHLIGHT_FILE_INVALID", "闪光点照片校验失败，请重新上传", 422);
     }
     try {
-      return await app.jundeAuth.transaction(async (client) => {
+      const finalized = await app.jundeAuth.transaction(async (client) => {
         const attempt = await lockedAttempt(client, attemptId, session.user_id); editable(attempt);
         await ownedHighlight(client, attemptId, highlightId, session.user_id);
         const found = await client.query("SELECT * FROM other_record_highlight_photos WHERE id=$1 AND attempt_id=$2 AND highlight_id=$3 FOR UPDATE", [attachmentId, attemptId, highlightId]);
@@ -552,10 +633,10 @@ export function registerBatch4Routes(app, { pool, cos, config }) {
         // 客户端校验和可选（小程序读全文件代价高）：提供时对账，缺失时以服务端校验为唯一事实源。
         if (body.fileMeta.sha256 && verified.sha256.toLowerCase() !== body.fileMeta.sha256.toLowerCase()) throw app.jundeAuth.businessError("HIGHLIGHT_HASH_MISMATCH", "闪光点照片校验和不匹配", 422);
         try {
-          const finalized = await client.query("UPDATE other_record_highlight_photos SET status='ready',mime_type=$2,size_bytes=$3,sha256=$4,storage_version_id=$5,verified_at=now(),verification_locked_by=NULL,verification_lease_expires_at=NULL,updated_at=now() WHERE id=$1 RETURNING *", [attachmentId, verified.mimeType, verified.sizeBytes, verified.sha256.toLowerCase(), verified.storageVersionId]);
+          const ready = await client.query("UPDATE other_record_highlight_photos SET status='ready',mime_type=$2,size_bytes=$3,sha256=$4,storage_version_id=$5,verified_at=now(),verification_locked_by=NULL,verification_lease_expires_at=NULL,updated_at=now() WHERE id=$1 RETURNING *", [attachmentId, verified.mimeType, verified.sizeBytes, verified.sha256.toLowerCase(), verified.storageVersionId]);
           const revision = Number((await client.query("UPDATE survey_attempts SET revision=revision+1,last_saved_at=now() WHERE id=$1 RETURNING revision", [attemptId])).rows[0].revision);
           await writeAudit(client, session, "highlight_photo_uploaded", "assignment", attempt.assignment_id, { attemptId, highlightId, attachmentId, sizeBytes: verified.sizeBytes });
-          return { photo: await highlightPhotoView(cos, finalized.rows[0]), revision };
+          return { snapshot: highlightPhotoSnapshot(ready.rows[0]), revision };
         } catch (error) {
           if (error.code === "23505") {
             // 重复照片：抛出标记错误；租约释放必须在全新事务里做（当前事务已因唯一冲突中止，
@@ -565,6 +646,7 @@ export function registerBatch4Routes(app, { pool, cos, config }) {
           throw error;
         }
       });
+      return { photo: await signedHighlightPhoto(cos, finalized.snapshot), revision: finalized.revision };
     } catch (error) {
       // 统一收口：凡在持租约期间发生的失败（hash 不匹配/唯一冲突/落库失败/竞态），都在
       // 全新事务里释放 60 秒租约——绝不把租约悬挂成无可恢复的 202；确定性失败（重复照片）

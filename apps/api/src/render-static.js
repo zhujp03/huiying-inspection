@@ -22,7 +22,11 @@ const MIME = {
 };
 
 const defaultDist = (segment) => resolve(process.cwd(), "apps", segment, "dist");
-const notFound = (message) => Object.assign(new Error(message), { code: "STATIC_NOT_FOUND", statusCode: 404 });
+// 抛错前先打 nosniff：错误响应同样不允许浏览器嗅探内容类型。
+const notFound = (reply, message) => {
+  reply.header("x-content-type-options", "nosniff");
+  return Object.assign(new Error(message), { code: "STATIC_NOT_FOUND", statusCode: 404, isBusinessError: true });
+};
 
 function resolveWithin(distRoot, urlPath) {
   if (urlPath.includes("\0")) return null;
@@ -33,6 +37,7 @@ function resolveWithin(distRoot, urlPath) {
     return null; // 畸形百分号编码直接视为未命中
   }
   if (decoded.includes("\0")) return null;
+  if (/\.map$/i.test(decoded)) return null; // source map 含源码结构，绝不对外托管
   const target = resolve(distRoot, `.${sep}${decoded.replace(/^\/+/, "")}`);
   const rootWithSep = distRoot.endsWith(sep) ? distRoot : distRoot + sep;
   if (target !== distRoot && !target.startsWith(rootWithSep)) return null;
@@ -57,8 +62,11 @@ async function statWithin(distRoot, urlPath) {
 }
 
 function sendFile(reply, { target, size }, contentType) {
-  reply.header("content-type", contentType || MIME[extname(target).toLowerCase()] || "application/octet-stream");
-  if (contentType?.includes("text/html")) reply.header("cache-control", "no-cache");
+  const type = contentType || MIME[extname(target).toLowerCase()] || "application/octet-stream";
+  reply.header("content-type", type);
+  reply.header("x-content-type-options", "nosniff");
+  // 按实际 MIME 判定入口 HTML：直访 /index.html 也必须 no-cache（不能跟静态资源一起缓存）。
+  if (type.includes("text/html")) reply.header("cache-control", "no-cache");
   reply.header("content-length", size);
   // pathToFileURL 规避特殊字符路径的流式读取边界。
   return reply.send(createReadStream(pathToFileURL(target)));
@@ -66,7 +74,7 @@ function sendFile(reply, { target, size }, contentType) {
 
 async function sendIndex(reply, distRoot) {
   const found = await statWithin(distRoot, "index.html");
-  if (!found) throw notFound("前端入口缺失");
+  if (!found) throw notFound(reply, "前端入口缺失");
   reply.header("cache-control", "no-cache");
   return sendFile(reply, found, "text/html; charset=utf-8");
 }
@@ -79,7 +87,7 @@ export function registerRenderStaticRoutes(app, { webDist = defaultDist("web"), 
     }
   }
 
-  const api404 = (request, reply) => reply.code(404).send({ error: { code: "ROUTE_NOT_FOUND", message: `Route ${request.method}:${request.url} not found`, requestId: request.id } });
+  const api404 = (request, reply) => reply.header("x-content-type-options", "nosniff").code(404).send({ error: { code: "ROUTE_NOT_FOUND", message: `Route ${request.method}:${request.url} not found`, requestId: request.id } });
 
   // Admin 客户端路由回退规则（/admin/*，静态资源未命中时）：
   //   无扩展名且无路径穿越痕迹的路径 → 回退 Admin index.html。Admin 是真实 pathname 路由的
@@ -104,7 +112,7 @@ export function registerRenderStaticRoutes(app, { webDist = defaultDist("web"), 
   };
 
   // Admin：/admin 308 到 /admin/（目录语义）；入口与无扩展名的客户端页面路径回退 index。
-  app.get("/admin", (_request, reply) => reply.redirect("/admin/", 308));
+  app.get("/admin", (_request, reply) => reply.header("x-content-type-options", "nosniff").redirect("/admin/", 308));
   app.get("/admin/", (_request, reply) => sendIndex(reply, adminDist));
   app.get("/admin/index.html", (_request, reply) => sendIndex(reply, adminDist));
   app.get("/admin/*", async (request, reply) => {
@@ -116,7 +124,7 @@ export function registerRenderStaticRoutes(app, { webDist = defaultDist("web"), 
       return sendFile(reply, found);
     }
     // 静态资源未命中：客户端页面路径（无扩展名）回退 index，交由前端路由渲染（含友好 404 页）。
-    if (!isLikelyAdminPagePath(relative)) throw notFound("静态资源不存在");
+    if (!isLikelyAdminPagePath(relative)) throw notFound(reply, "静态资源不存在");
     return sendIndex(reply, adminDist);
   });
 
@@ -131,8 +139,16 @@ export function registerRenderStaticRoutes(app, { webDist = defaultDist("web"), 
       || urlPath === "/live" || urlPath === "/ready" || urlPath === "/metrics" || urlPath.startsWith("/admin")) {
       return api404(request, reply);
     }
-    // H5 区域：真实存在的资源文件直出；带扩展名的缺失资源 404（不用 index 冒充）；
+    // H5 区域：路径穿越/NUL 字节绝不为 SPA 回退兜底（编码形式同样拦截）；
+    // 真实存在的资源文件直出；带扩展名的缺失资源 404（不用 index 冒充）；
     // 无扩展名的未知路径回退 H5 index（hash 路由由前端处理）。
+    let decodedPath;
+    try {
+      decodedPath = decodeURIComponent(urlPath);
+    } catch {
+      return api404(request, reply); // 畸形百分号编码按未命中处理
+    }
+    if (decodedPath.includes("\0") || decodedPath.includes("..")) return api404(request, reply);
     const found = await statWithin(webDist, urlPath);
     if (found) {
       reply.header("cache-control", urlPath.startsWith("/assets/") ? "public, max-age=31536000, immutable" : "public, max-age=300");

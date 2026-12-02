@@ -97,9 +97,44 @@ describe("Tencent CAPTCHA provider", () => {
     await expect(provider.verifyCaptcha({ ticket: "t", randstr: "r" })).rejects.toMatchObject({ code: "PROVIDER_NETWORK", statusCode: 503, retryable: true });
     vi.unstubAllGlobals();
   });
+
+  it("treats an HTTP 200 Response.Error as a retryable supplier failure, not a captcha rejection", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ Response: { Error: { Code: "AuthFailure.SecretIdNotFound", Message: "密钥不存在" }, RequestId: "req-err" } }), { status: 200 })));
+    const provider = createTencentCaptchaProvider(captchaConfig, { debug() {} });
+    await expect(provider.verifyCaptcha({ ticket: "t", randstr: "r" })).rejects.toMatchObject({ code: "CAPTCHA_UNAVAILABLE", statusCode: 503, retryable: true, isBusinessError: true });
+    vi.unstubAllGlobals();
+  });
 });
 
 describe("Tencent SMS provider", () => {
+  it("maps the underscore purpose password_reset to the passwordReset template", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ Response: { SendStatusSet: [{ Code: "Ok", MessageId: "msg-2" }] } }), { status: 200 })));
+    const provider = createTencentSmsProvider({ SMS_SECRET_ID: "AKID", SMS_SECRET_KEY: "k", SMS_SDK_APP_ID: "1400000000", SMS_SIGN_NAME: "签", SMS_TEMPLATE_IDS: { registration: "12345", passwordReset: "67890" } }, { debug() {} });
+    await provider.sendSms({ phone: "+8613800000000", code: "123456", purpose: "password_reset" });
+    expect(JSON.parse(fetch.mock.calls[0][1].body).TemplateId).toBe("67890");
+    vi.unstubAllGlobals();
+  });
+
+  it("fails closed with SMS_NOT_CONFIGURED for unknown purposes or missing credentials", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ Response: { SendStatusSet: [{ Code: "Ok" }] } }), { status: 200 })));
+    const templates = { registration: "12345", passwordReset: "67890" };
+    const unknown = createTencentSmsProvider({ SMS_SECRET_ID: "AKID", SMS_SECRET_KEY: "k", SMS_SDK_APP_ID: "1", SMS_SIGN_NAME: "签", SMS_TEMPLATE_IDS: templates }, { debug() {} });
+    await expect(unknown.sendSms({ phone: "+8613800000000", code: "123456", purpose: "signup" })).rejects.toMatchObject({ code: "SMS_NOT_CONFIGURED", statusCode: 503 });
+    const missingTemplate = createTencentSmsProvider({ SMS_SECRET_ID: "AKID", SMS_SECRET_KEY: "k", SMS_SDK_APP_ID: "1", SMS_SIGN_NAME: "签", SMS_TEMPLATE_IDS: { registration: "12345" } }, { debug() {} });
+    await expect(missingTemplate.sendSms({ phone: "+8613800000000", code: "123456", purpose: "password_reset" })).rejects.toMatchObject({ code: "SMS_NOT_CONFIGURED", statusCode: 503 });
+    const missingSecretKey = createTencentSmsProvider({ SMS_SECRET_ID: "AKID", SMS_SDK_APP_ID: "1", SMS_SIGN_NAME: "签", SMS_TEMPLATE_IDS: templates }, { debug() {} });
+    await expect(missingSecretKey.sendSms({ phone: "+8613800000000", code: "123456", purpose: "registration" })).rejects.toMatchObject({ code: "SMS_NOT_CONFIGURED", statusCode: 503 });
+    expect(fetch).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+
+  it("treats an HTTP 200 Response.Error as a retryable supplier failure, not a user rejection", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ Response: { Error: { Code: "AuthFailure.SignatureFailure", Message: "签名校验失败" }, RequestId: "req-sms" } }), { status: 200 })));
+    const provider = createTencentSmsProvider({ SMS_SECRET_ID: "AKID", SMS_SECRET_KEY: "k", SMS_SDK_APP_ID: "1", SMS_SIGN_NAME: "签", SMS_TEMPLATE_IDS: { registration: "12345" } }, { debug() {} });
+    await expect(provider.sendSms({ phone: "+8613800000000", code: "123456", purpose: "registration" })).rejects.toMatchObject({ code: "SMS_UNAVAILABLE", statusCode: 503, retryable: true, isBusinessError: true });
+    vi.unstubAllGlobals();
+  });
+
   it("sends through SendSms and returns the provider message id", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ Response: { SendStatusSet: [{ Code: "Ok", MessageId: "msg-1" }] } }), { status: 200 })));
     const provider = createTencentSmsProvider({ SMS_SECRET_ID: "AKID", SMS_SECRET_KEY: "k", SMS_SDK_APP_ID: "1400000000", SMS_SIGN_NAME: "君德测试", SMS_TEMPLATE_IDS: { registration: "12345" } }, { debug() {} });

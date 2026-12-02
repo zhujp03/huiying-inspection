@@ -6,6 +6,8 @@ const shanghaiDate = (date) => new Intl.DateTimeFormat("en-CA", { timeZone: "Asi
 
 export function registerStatsRoutes(app, { pool }) {
   app.get("/api/admin/stats/dashboard", async (request) => {
+    // 未配置认证时明确 503（而不是在会话查询/空池上空指针 500），与 batch3/batch4 的管理端入口一致。
+    if (!app.jundeAuth.configured) throw app.jundeAuth.businessError("AUTH_NOT_CONFIGURED", "认证服务暂未配置", 503, { retryable: true });
     const session = await app.jundeAuth.adminReadSession(request, "stats:read");
     const today = shanghaiDate(new Date());
     const filter = DashboardFilterSchema.parse({

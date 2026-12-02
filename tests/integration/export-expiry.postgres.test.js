@@ -226,4 +226,46 @@ describe.sequential("PostgreSQL export expiry", () => {
     expect(detail.json()).toMatchObject({ status: "succeeded" });
     await app.close();
   });
+
+  test("导出下载按当前范围复核：范围收窄后列表无链接、详情 403；单条签名失败不拖垮列表", async () => {
+    const cos = fakeCos();
+    const { app, headers, storeId, versionId, userId } = await createAdminApp(cos);
+    const submissionId = await insertSubmission({ storeId, versionId, userId }, 3);
+    const requested = await app.inject({ method: "POST", url: "/api/admin/exports", headers, payload: { submissionId } });
+    expect(requested.statusCode, requested.body).toBe(202);
+    expect(await runExportJobs({ pool, cos })).toMatchObject({ claimed: 1, completed: 1 });
+    const jobId = requested.json().id;
+
+    const before = await app.inject({ method: "GET", url: "/api/admin/exports", headers: { cookie: headers.cookie } });
+    expect(before.json().items.find((item) => item.id === jobId).downloadUrl).toBe("https://private.example.test/export");
+
+    // 范围收回（all → 无有效范围）：列表不再签发下载链接，详情 403
+    await pool.query("UPDATE user_data_scopes SET revoked_at=now() WHERE user_id=$1", [userId]);
+    const narrowed = await app.inject({ method: "GET", url: "/api/admin/exports", headers: { cookie: headers.cookie } });
+    expect(narrowed.statusCode, narrowed.body).toBe(200);
+    expect(narrowed.json().items.find((item) => item.id === jobId).downloadUrl).toBeNull();
+    const denied = await app.inject({ method: "GET", url: `/api/admin/exports/${jobId}`, headers: { cookie: headers.cookie } });
+    expect(denied.statusCode).toBe(403);
+    expect(denied.json().error.code).toBe("SCOPE_FORBIDDEN");
+
+    // 范围恢复后照常下载
+    await pool.query("UPDATE user_data_scopes SET revoked_at=NULL WHERE user_id=$1", [userId]);
+    const restored = await app.inject({ method: "GET", url: `/api/admin/exports/${jobId}`, headers: { cookie: headers.cookie } });
+    expect(restored.statusCode, restored.body).toBe(200);
+    expect(restored.json().downloadUrl).toBe("https://private.example.test/export");
+
+    // 单条签名失败：不拖垮列表，按失败态呈现
+    const originalSign = app.jundeCos.createExportDownloadUrl;
+    app.jundeCos.createExportDownloadUrl = async () => { throw new Error("sign down"); };
+    try {
+      const degraded = await app.inject({ method: "GET", url: "/api/admin/exports", headers: { cookie: headers.cookie } });
+      expect(degraded.statusCode, degraded.body).toBe(200);
+      const item = degraded.json().items.find((entry) => entry.id === jobId);
+      expect(item.downloadUrl).toBeNull();
+      expect(item.status).toBe("failed");
+    } finally {
+      app.jundeCos.createExportDownloadUrl = originalSign;
+    }
+    await app.close();
+  });
 });

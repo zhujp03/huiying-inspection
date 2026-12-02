@@ -29,7 +29,7 @@ const GRANT_PURPOSE = "junde-local-storage-grants-v1";
 // key 只允许 ASCII 安全字符（无反斜杠/控制字符），拒绝 ".."，并要求解析后落在根内。
 const KEY_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9/._-]{0,500}$/;
 
-const storageError = (code, message, statusCode = 500, retryable = false) => Object.assign(new Error(message), { code, statusCode, retryable });
+const storageError = (code, message, statusCode = 500, retryable = false) => Object.assign(new Error(message), { code, statusCode, retryable, isBusinessError: true });
 const invalidKey = () => storageError("STORAGE_KEY_INVALID", "存储对象标识不合法", 400);
 const missingObject = () => storageError("STORAGE_OBJECT_MISSING", "存储对象不存在或已删除", 404);
 const grantInvalid = (message = "存储访问授权无效") => storageError("STORAGE_GRANT_INVALID", message, 403);
@@ -137,8 +137,12 @@ export function createLocalStorageProvider(config, clock = () => new Date(), log
   //    规范化约束在其下），绝不从 / 开始递归 mkdir 凭空造挂载点；开发/测试回退到首个已存在祖先。
   // 2) 挂载父目录必须可写（写入探针），缺失/只读直接失败关闭。
   // 3) 递归创建根目录后做 realpath 包含复核：父目录被符号链接调包导致的逃逸在此失败。
-  const assertReady = async () => {
-    assertConfigured();
+  // 探针结果短时缓存 + 单飞：路由每次就绪检查都打磁盘探针没有必要；并发 init 也只探一次。
+  // 失败不写缓存，下一次调用立即重试。
+  const READY_CACHE_MS = 2000;
+  let readyCheckedAt = 0;
+  let readyProbe = null;
+  const probeReadiness = async () => {
     let mountParent;
     if (config.NODE_ENV === "production") {
       // 生产（render 目标唯一合法）：持久磁盘挂载点必须已由平台挂载好。
@@ -149,7 +153,8 @@ export function createLocalStorageProvider(config, clock = () => new Date(), log
       while (mountParent !== path.dirname(mountParent) && !existsSync(mountParent)) mountParent = path.dirname(mountParent);
       if (!existsSync(mountParent)) throw storageError("LOCAL_STORAGE_MOUNT_MISSING", `本地存储挂载父目录不存在：${mountParent}`, 500);
     }
-    const mountProbe = path.join(mountParent, `.mount-probe-${process.pid}`);
+    // 探针文件名带随机后缀：共享 PID 的多实例/并发探针不再互相覆盖删除。
+    const mountProbe = path.join(mountParent, `.mount-probe-${process.pid}-${randomBytes(8).toString("hex")}`);
     await writeFile(mountProbe, String(clock().getTime()));
     await rm(mountProbe, { force: true });
     await mkdir(root, { recursive: true });
@@ -160,9 +165,15 @@ export function createLocalStorageProvider(config, clock = () => new Date(), log
     if (realRoot !== realMount && !realRoot.startsWith(realMountWithSep)) {
       throw storageError("LOCAL_STORAGE_ROOT_ESCAPED", "本地存储根目录解析后不在挂载父目录之内（疑似符号链接逃逸）", 500);
     }
-    const probe = path.join(root, `.ready-probe-${process.pid}`);
+    const probe = path.join(root, `.ready-probe-${process.pid}-${randomBytes(8).toString("hex")}`);
     await writeFile(probe, String(clock().getTime()));
     await rm(probe, { force: true });
+  };
+  const assertReady = async () => {
+    assertConfigured();
+    if (clock().getTime() - readyCheckedAt < READY_CACHE_MS) return;
+    if (!readyProbe) readyProbe = probeReadiness().then(() => { readyCheckedAt = clock().getTime(); }).finally(() => { readyProbe = null; });
+    await readyProbe;
   };
 
   // 签名直传目标：与 COS POST Policy 同形（POST multipart + formData 字段 + expiresAt），
@@ -201,7 +212,7 @@ export function createLocalStorageProvider(config, clock = () => new Date(), log
     }
     const expectedSize = Number(expectedSizeBytes);
     if (!Number.isSafeInteger(body.length) || body.length !== expectedSize) throw storageError("EVIDENCE_FILE_INVALID", "对象大小不匹配", 422);
-    if (!isEvidenceContentValid(type, body)) throw storageError("EVIDENCE_FILE_INVALID", "文件内容与声明类型不符", 422);
+    if (!isEvidenceContentValid(type, body, declaredContentType)) throw storageError("EVIDENCE_FILE_INVALID", "文件内容与声明类型不符", 422);
     const sha256 = createHash("sha256").update(body).digest("hex");
     return { sizeBytes: body.length, mimeType: declaredContentType, sha256, storageVersionId: null, durationSeconds: null };
   };

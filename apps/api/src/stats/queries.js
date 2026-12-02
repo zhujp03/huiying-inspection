@@ -7,7 +7,8 @@ const FROM_JOINS = `FROM submission_versions sv
   JOIN stores s ON s.id = c.store_id
   LEFT JOIN brands b ON b.id = s.brand_id
   JOIN regions r ON r.id = s.region_id
-  LEFT JOIN regions cr ON cr.id = r.parent_id`;
+  LEFT JOIN regions cr ON cr.id = r.parent_id
+  LEFT JOIN regions pr ON pr.id = cr.parent_id`;
 const DETAIL_FROM_JOINS = `FROM submission_question_scores sqs
   JOIN submission_versions sv ON sv.id = sqs.submission_id
   JOIN audit_campaigns c ON c.id = sv.campaign_id
@@ -36,7 +37,8 @@ export function monthRange(from, to) {
 
 function baseConditions(filter, userId, params) {
   params.push(filter.from, filter.to);
-  const conditions = ["sv.submitted_at >= $1::date", "sv.submitted_at < ($2::date + INTERVAL '1 day')"];
+  // 显式按北京时间取自然日边界：依赖会话时区时，UTC 部署下北京时间 00:00-07:59 的提交会串到前一天/前一月。
+  const conditions = ["sv.submitted_at >= ($1::date::timestamp AT TIME ZONE 'Asia/Shanghai')", "sv.submitted_at < (($2::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')"];
   const optional = [["brandId", "s.brand_id"], ["cityRegionId", "r.parent_id"], ["regionId", "s.region_id"], ["storeId", "s.id"]];
   for (const [key, column] of optional) {
     if (filter[key]) {
@@ -57,17 +59,20 @@ export async function fetchDashboardStats(pool, filter, userId) {
   const trendRows = await pool.query(`SELECT ${MONTH_EXPR} AS month, count(*)::int submissions, SUM(sv.total_score) awarded, SUM(sv.max_score) max_score
     ${FROM_JOINS} ${whereSql} GROUP BY 1 ORDER BY 1`, params);
 
-  const storeRows = await pool.query(`SELECT s.id store_id, s.name store_name, b.name brand_name, cr.name city_name, ${MONTH_EXPR} AS month,
+  // 直辖市的地级节点是「市辖区/县」占位，展示回退省名；无城市层（门店直挂省级）时取门店区域名，避免空城市。
+  const storeRows = await pool.query(`SELECT s.id store_id, s.name store_name, b.name brand_name,
+      COALESCE(CASE WHEN cr.name IN ('市辖区','县') THEN pr.name ELSE cr.name END, r.name) city_name, ${MONTH_EXPR} AS month,
       count(*)::int submissions, SUM(sv.total_score) awarded, SUM(sv.max_score) max_score
-    ${FROM_JOINS} ${whereSql} GROUP BY s.id, s.name, b.name, cr.name, ${MONTH_EXPR} ORDER BY s.name`, params);
+    ${FROM_JOINS} ${whereSql} GROUP BY s.id, s.name, b.name, cr.name, pr.name, r.name, ${MONTH_EXPR} ORDER BY s.name`, params);
 
   const categoryRows = await pool.query(`SELECT s.id store_id, s.name store_name, sqs.category,
       SUM(sqs.awarded_score) awarded, SUM(sqs.max_score) max_score
     ${DETAIL_FROM_JOINS} ${whereSql} GROUP BY s.id, s.name, sqs.category`, params);
 
-  const questionRows = await pool.query(`SELECT sqs.question_number, MIN(sqs.question_text) question_text, ${MONTH_EXPR} AS month,
+  // 按 question_key（跨版本稳定标识）聚合：题号只是展示顺序，会被重排；同一题号在不同版本可能是不同的题。
+  const questionRows = await pool.query(`SELECT sqs.question_key, MIN(sqs.question_number) question_number, MIN(sqs.question_text) question_text, ${MONTH_EXPR} AS month,
       SUM(sqs.awarded_score) awarded, SUM(sqs.max_score) max_score
-    ${DETAIL_FROM_JOINS} ${whereSql} GROUP BY sqs.question_number, ${MONTH_EXPR} ORDER BY sqs.question_number`, params);
+    ${DETAIL_FROM_JOINS} ${whereSql} GROUP BY sqs.question_key, ${MONTH_EXPR} ORDER BY MIN(sqs.question_number), sqs.question_key`, params);
 
   const categoryList = await pool.query("SELECT code, name FROM question_categories ORDER BY sort_order, created_at");
 
@@ -114,11 +119,12 @@ export async function fetchDashboardStats(pool, filter, userId) {
 
   const questionMap = new Map();
   for (const row of questionRows.rows) {
-    const identity = `${row.question_number}|${row.question_text}`;
-    let entry = questionMap.get(identity);
+    // 以 question_key 作为考核点身份：同题号的不同题不会被合并，同题跨版本的月度值也不会互相覆盖。
+    // 展示值沿用基线格式 k{题号}（题号取聚合组内最小值），不把内部随机 key 暴露给后台/导出。
+    let entry = questionMap.get(row.question_key);
     if (!entry) {
       entry = { key: `k${row.question_number}`, number: row.question_number, text: row.question_text, awarded: 0, maxScore: 0, monthMap: new Map(months.map((month) => [month, null])) };
-      questionMap.set(identity, entry);
+      questionMap.set(row.question_key, entry);
     }
     entry.awarded += Number(row.awarded);
     entry.maxScore += Number(row.max_score);

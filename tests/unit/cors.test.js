@@ -2,6 +2,7 @@
 // （localhost/127.0.0.1 任意端口），保证本机 Admin dev server 不受 .env 域名占位值影响。
 import { describe, expect, it } from "vitest";
 import { buildApp } from "../../apps/api/src/app.js";
+import { loadConfig } from "../../apps/api/src/config.js";
 
 const baseConfig = { API_REQUEST_TIMEOUT_MS: 12000, ADMIN_ORIGIN: "https://dev-admin.example.cn" };
 
@@ -28,5 +29,25 @@ describe("CORS origin policy", () => {
     expect(await allowOrigin(config, "https://dev-admin.example.cn")).toBe("https://dev-admin.example.cn");
     expect(await allowOrigin(config, "http://127.0.0.1:5173")).toBeUndefined();
     expect(await allowOrigin(config, "https://evil.example.com")).toBeUndefined();
+  });
+
+  it("normalizes trailing slashes on public origins so exact CORS matching still holds", async () => {
+    const config = loadConfig({
+      NODE_ENV: "test",
+      ADMIN_ORIGIN: "https://x.example.com/",
+      PUBLIC_API_ORIGIN: "https://api.x.example.com///",
+      MINIAPP_API_BASE_URL: "https://api.x.example.com/",
+      WEB_ORIGIN: "https://web.x.example.com/",
+    });
+    expect(config.ADMIN_ORIGIN).toBe("https://x.example.com");
+    expect(config.PUBLIC_API_ORIGIN).toBe("https://api.x.example.com");
+    expect(config.MINIAPP_API_BASE_URL).toBe("https://api.x.example.com");
+    expect(config.WEB_ORIGIN).toBe("https://web.x.example.com");
+    expect(await allowOrigin(config, "https://x.example.com")).toBe("https://x.example.com");
+    expect(await allowOrigin(config, "https://x.example.com/")).toBeUndefined();
+
+    // RENDER_EXTERNAL_URL 派生值同样去尾斜杠（render 目标的四个公开 Origin 同源）。
+    const derived = loadConfig({ NODE_ENV: "test", DEPLOYMENT_TARGET: "render", RENDER_EXTERNAL_URL: "https://junde.example.cn/" });
+    for (const key of ["PUBLIC_API_ORIGIN", "MINIAPP_API_BASE_URL", "ADMIN_ORIGIN", "WEB_ORIGIN"]) expect(derived[key]).toBe("https://junde.example.cn");
   });
 });

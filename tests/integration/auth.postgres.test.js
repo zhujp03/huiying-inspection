@@ -216,7 +216,7 @@ describe.sequential("PostgreSQL authentication", () => {
     expect(cappedMaxAge).toBeLessThanOrEqual(90);
     // 登出：cookie 被清除，旧 cookie 不能复活会话
     await pool.query("UPDATE auth_sessions SET idle_expires_at = now() + interval '10 minutes', absolute_expires_at = now() + interval '12 hours' WHERE user_id = $1 AND kind = 'admin'", [adminId]);
-    const logout = await app.inject({ method: "POST", url: "/api/admin/auth/logout", headers: { cookie: login.headers["set-cookie"] } });
+    const logout = await app.inject({ method: "POST", url: "/api/admin/auth/logout", headers: { cookie: login.headers["set-cookie"], "x-csrf-token": firstToken } });
     expect(logout.statusCode).toBe(204);
     const logoutCookie = String(logout.headers["set-cookie"]);
     expect(logoutCookie).toMatch(/junde_admin_session=;/);

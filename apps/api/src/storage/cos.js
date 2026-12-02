@@ -17,7 +17,10 @@ const hmacSha256 = (key, value) => createHmac("sha256", key).update(value).diges
 const sha256Hex = (value) => createHash("sha256").update(value).digest("hex");
 const privateBucketUrl = (bucket, region) => `https://${bucket}.cos.${region}.myqcloud.com`;
 
-const cosError = (code, message, statusCode = 503, retryable = true) => Object.assign(new Error(message), { code, statusCode, retryable });
+const cosError = (code, message, statusCode = 503, retryable = true) => Object.assign(new Error(message), { code, statusCode, retryable, isBusinessError: true });
+
+// 预览响应头白名单：未声明或不在白名单时按二进制下载处理，防止私有桶对象被浏览器当 HTML/SVG 执行。
+const PREVIEW_CONTENT_TYPES = new Set(["image/jpeg", "image/png", "audio/mpeg", "audio/aac", "audio/mp4", "audio/x-m4a", "audio/webm"]);
 
 // --- 可续期凭证 Provider ----------------------------------------------------
 export function createCosCredentialProvider(config, clock = () => new Date(), logger = console) {
@@ -134,14 +137,15 @@ export function createCosProvider(config, clock = () => new Date(), logger = con
     if (!backupConfigured) throw cosError("BACKUP_COS_NOT_CONFIGURED", "备份文件服务尚未配置", 503, true);
     await provider.getCredentials();
   };
-  const clients = new Map();
+  // 凭证轮换时只保留最新一个 SDK 客户端：旧实现按 key 无上限累积 Map，长期运行会泄漏实例。
+  let client = null;
+  let clientKey = "";
   const call = async (method, params) => {
     const credentials = await provider.getCredentials();
     const key = `${credentials.secretId}:${sha256Hex(credentials.token)}`;
-    let client = clients.get(key);
-    if (!client) {
+    if (!client || clientKey !== key) {
       client = new COS({ SecretId: credentials.secretId, SecretKey: credentials.secretKey, SecurityToken: credentials.token });
-      clients.set(key, client);
+      clientKey = key;
     }
     return new Promise((resolve, reject) => client[method](params, (error, data) => error ? reject(error) : resolve(data)));
   };
@@ -174,23 +178,36 @@ export function createCosProvider(config, clock = () => new Date(), logger = con
     const head = await call("headObject", params);
     const headers = Object.fromEntries(Object.entries(head.headers || {}).map(([name, value]) => [name.toLowerCase(), value]));
     const sizeBytes = Number(headers["content-length"]);
-    if (!Number.isSafeInteger(sizeBytes) || sizeBytes !== expectedSizeBytes) throw Object.assign(new Error("对象大小不匹配"), { code: "EVIDENCE_FILE_INVALID", statusCode: 422 });
-    if (headers["x-cos-meta-upload-nonce"] !== uploadNonce) throw Object.assign(new Error("对象上传凭据不匹配"), { code: "EVIDENCE_UPLOAD_INVALID", statusCode: 422 });
+    const expectedSize = Number(expectedSizeBytes);
+    if (!Number.isSafeInteger(sizeBytes) || !Number.isSafeInteger(expectedSize) || sizeBytes !== expectedSize) throw Object.assign(new Error("对象大小不匹配"), { code: "EVIDENCE_FILE_INVALID", statusCode: 422, isBusinessError: true });
+    if (headers["x-cos-meta-upload-nonce"] !== uploadNonce) throw Object.assign(new Error("对象上传凭据不匹配"), { code: "EVIDENCE_UPLOAD_INVALID", statusCode: 422, isBusinessError: true });
     const downloaded = await call("getObject", params);
     const body = Buffer.isBuffer(downloaded.Body) ? downloaded.Body : Buffer.from(downloaded.Body || "");
     // 魔数闸与本地磁盘形态共用同一份判定（storage/content-type.js）：含 audio/webm（EBML），
     // 与上传白名单及 batch3 的 webm 等价校验口径一致，不做格式重标定。
-    if (!isEvidenceContentValid(type, body)) throw Object.assign(new Error("文件内容与声明类型不符"), { code: "EVIDENCE_FILE_INVALID", statusCode: 422 });
+    if (!isEvidenceContentValid(type, body, declaredContentType)) throw Object.assign(new Error("文件内容与声明类型不符"), { code: "EVIDENCE_FILE_INVALID", statusCode: 422, isBusinessError: true });
     const sha256 = createHash("sha256").update(body).digest("hex");
     return { sizeBytes, mimeType: declaredContentType, sha256, storageVersionId: headers["x-cos-version-id"] || null, durationSeconds: null };
   };
-  const createPreviewUrl = async (key) => {
+  // 版本化预览：versionId 绑定已校验的对象版本（防覆盖后预览漂移）。响应头覆盖只在调用方显式
+  // 传入 contentType 时生效（白名单内联、非白名单降级下载）；未传则 Query 与基线完全一致
+  // （仅 response-content-disposition: inline），既有预览不因新增安全头被改成下载附件。
+  const createPreviewUrl = async (key, { versionId = null, contentType = "" } = {}) => {
     assertConfigured();
     const credentials = await provider.getCredentials();
     const now = clock();
     const expiresAt = new Date(Math.min(now.getTime() + config.COS_PREVIEW_TTL_SECONDS * 1000, credentials.expiresAt.getTime()));
     if (expiresAt <= now) throw cosError("COS_CREDENTIALS_EXPIRED", "私有文件服务凭据已过期", 503, true);
-    const data = await call("getObjectUrl", { Bucket: config.COS_EVIDENCE_BUCKET, Region: config.COS_REGION, Key: key, Sign: true, Protocol: "https:", Method: "GET", Expires: Math.floor((expiresAt.getTime() - now.getTime()) / 1000), Query: { "response-content-disposition": "inline" } });
+    const declared = String(contentType || "").split(";")[0].trim().toLowerCase();
+    const responseQuery = !declared ? { "response-content-disposition": "inline" } : (PREVIEW_CONTENT_TYPES.has(declared)
+      ? { "response-content-type": declared, "response-content-disposition": "inline" }
+      : { "response-content-type": "application/octet-stream", "response-content-disposition": "attachment" });
+    const data = await call("getObjectUrl", {
+      Bucket: config.COS_EVIDENCE_BUCKET, Region: config.COS_REGION, Key: key, Sign: true, Protocol: "https:", Method: "GET",
+      ...(versionId ? { VersionId: String(versionId) } : {}),
+      Expires: Math.floor((expiresAt.getTime() - now.getTime()) / 1000),
+      Query: responseQuery,
+    });
     return { url: data.Url, expiresAt: expiresAt.toISOString() };
   };
   const deleteObject = async (key) => {
@@ -209,7 +226,8 @@ export function createCosProvider(config, clock = () => new Date(), logger = con
     const head = await call("headObject", params);
     const headers = Object.fromEntries(Object.entries(head.headers || {}).map(([name, value]) => [name.toLowerCase(), String(value)]));
     const sizeBytes = Number(headers["content-length"]);
-    if (!Number.isSafeInteger(sizeBytes) || sizeBytes !== expectedSizeBytes) throw Object.assign(new Error("对象大小不匹配"), { code: "OBJECT_SIZE_MISMATCH" });
+    const expectedSize = Number(expectedSizeBytes);
+    if (!Number.isSafeInteger(sizeBytes) || !Number.isSafeInteger(expectedSize) || sizeBytes !== expectedSize) throw Object.assign(new Error("对象大小不匹配"), { code: "OBJECT_SIZE_MISMATCH" });
     const downloaded = await call("getObject", params);
     const body = Buffer.isBuffer(downloaded.Body) ? downloaded.Body : Buffer.from(downloaded.Body || "");
     const sha256 = createHash("sha256").update(body).digest("hex");
@@ -226,8 +244,12 @@ export function createCosProvider(config, clock = () => new Date(), logger = con
     const headers = Object.fromEntries(Object.entries(object.headers || {}).map(([name, value]) => [name.toLowerCase(), String(value)]));
     const restore = headers["x-cos-restore"] || "";
     if (/ongoing-request\s*=\s*["']?true/i.test(restore)) return { status: "restoring", expiresAt: null };
-    const expiry = restore.match(/expiry-date\s*=\s*["']?([^,"']+)/i)?.[1];
-    return { status: "ready", expiresAt: expiry ? new Date(expiry).toISOString() : null };
+    // COS 返回形如 expiry-date="Fri, 23 Dec 2026 00:00:00 GMT"：必须先取双引号内完整日期，
+    // 按逗号截断会得到 "Fri" 并在 toISOString() 抛 RangeError。
+    const expiryMatch = restore.match(/expiry-date\s*=\s*(?:"([^"]+)"|'([^']+)'|([^,\s]+))/i);
+    const expiryRaw = expiryMatch?.[1] || expiryMatch?.[2] || expiryMatch?.[3];
+    const expiry = expiryRaw ? new Date(expiryRaw) : null;
+    return { status: "ready", expiresAt: expiry && !Number.isNaN(expiry.getTime()) ? expiry.toISOString() : null };
   };
   const putExportObject = async ({ key, body, contentType = "text/csv; charset=utf-8" }) => {
     await assertExportConfigured();
@@ -241,8 +263,12 @@ export function createCosProvider(config, clock = () => new Date(), logger = con
   const createExportDownloadUrl = async (key) => {
     await assertExportConfigured();
     const credentials = await provider.getCredentials();
-    const now = clock(); const expiresAt = new Date(Math.min(now.getTime() + config.COS_PREVIEW_TTL_SECONDS * 1000, credentials.expiresAt.getTime()));
-    const data = await call("getObjectUrl", { Bucket: config.COS_EXPORT_BUCKET, Region: config.COS_REGION, Key: key, Sign: true, Protocol: "https:", Method: "GET", Expires: Math.floor((expiresAt.getTime() - now.getTime()) / 1000), Query: { "response-content-disposition": "attachment" } });
+    const now = clock();
+    const expiresAt = new Date(Math.min(now.getTime() + config.COS_PREVIEW_TTL_SECONDS * 1000, credentials.expiresAt.getTime()));
+    const expiresSeconds = Math.floor((expiresAt.getTime() - now.getTime()) / 1000);
+    // 临期凭证不签发下载链接：COS 要求 Expires >= 1，剩余不足 1 秒的链接一生成即失效。
+    if (Number.isNaN(expiresAt.getTime()) || expiresSeconds < 1) throw cosError("COS_CREDENTIALS_EXPIRED", "私有文件服务凭据已过期，无法签发下载链接", 503, true);
+    const data = await call("getObjectUrl", { Bucket: config.COS_EXPORT_BUCKET, Region: config.COS_REGION, Key: key, Sign: true, Protocol: "https:", Method: "GET", Expires: expiresSeconds, Query: { "response-content-disposition": "attachment" } });
     return { url: data.Url, expiresAt: expiresAt.toISOString() };
   };
   const putBackupObject = async ({ key, body, contentLength, sha256 }) => {
@@ -255,5 +281,5 @@ export function createCosProvider(config, clock = () => new Date(), logger = con
     const headers = Object.fromEntries(Object.entries(object.headers || {}).map(([name, value]) => [name.toLowerCase(), String(value)]));
     return { sizeBytes: Number(headers["content-length"]), sha256: headers["x-cos-meta-sha256"] || null, versionId: headers["x-cos-version-id"] || null };
   };
-  return Object.freeze({ configured, exportConfigured, backupConfigured, assertConfigured, assertReady, createPostTarget, verifyObject, createPreviewUrl, deleteObject, readObject, verifyStoredObject, requestArchiveRestore, archiveRestoreStatus, putExportObject, deleteExportObject, createExportDownloadUrl, putBackupObject, headBackupObject, newObjectSuffix: () => randomBytes(16).toString("hex") });
+  return Object.freeze({ configured, exportConfigured, backupConfigured, assertConfigured, assertReady, createPostTarget, verifyObject, createPreviewUrl, deleteObject, readObject, verifyStoredObject, requestArchiveRestore, archiveRestoreStatus, putExportObject, deleteExportObject, createExportDownloadUrl, putBackupObject, headBackupObject, newObjectSuffix: () => randomBytes(16).toString("hex"), get clientCacheSize() { return client ? 1 : 0; } });
 }

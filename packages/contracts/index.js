@@ -347,12 +347,24 @@ export const SubmissionRowSchema = z.object({ id: IdSchema, taskName: z.string()
 // failureCode：导出任务失败时的稳定业务错误码（如 EXPORT_SUBMISSION_SCORES_MISSING），
 // 供前端映射成可行动的安全提示；成功/进行中任务为 null。附加可选字段，不破坏既有消费方。
 export const ExportRowSchema = z.object({ id: IdSchema, kind: z.string().optional(), fileName: z.string(), createdByName: z.string(), createdAt: z.string(), status: z.string(), downloadUrl: z.string().url().nullable().optional(), failureCode: z.string().nullable().optional() });
+// 看板日期严格 YYYY-MM-DD 且必须真实存在：非法文本参与 SQL 比较会 500，跨月/跨年还会静默串月。
+const DashboardDateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "日期格式应为 YYYY-MM-DD").refine((value) => {
+  const [year, month, day] = value.split("-").map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}, "日期不存在");
 // 数据看板筛选：时间为问卷提交时间；月份按 Asia/Shanghai 自然月聚合；得分为得分率×100（0-100），分类/考核点得分为百分数（0-100）
 export const DashboardFilterSchema = z.object({
-  from: z.string().min(8).max(10), to: z.string().min(8).max(10),
-  brandId: IdSchema.optional(), cityRegionId: IdSchema.optional(), regionId: IdSchema.optional(), storeId: IdSchema.optional(),
+  from: DashboardDateSchema, to: DashboardDateSchema,
+  brandId: SecureUuidSchema.optional(), cityRegionId: SecureUuidSchema.optional(), regionId: SecureUuidSchema.optional(), storeId: SecureUuidSchema.optional(),
 }).strict().superRefine((value, context) => {
-  if (new Date(value.from) > new Date(value.to)) context.addIssue({ code: z.ZodIssueCode.custom, path: ["to"], message: "结束日期不能早于开始日期" });
+  if (value.to < value.from) {
+    context.addIssue({ code: z.ZodIssueCode.custom, path: ["to"], message: "结束日期不能早于开始日期" });
+    return;
+  }
+  // 与 monthRange 的 60 个月上限对齐：超跨度只会被静默截断，这里直接 422 拒绝。
+  const monthSpan = (Number(value.to.slice(0, 4)) * 12 + Number(value.to.slice(5, 7))) - (Number(value.from.slice(0, 4)) * 12 + Number(value.from.slice(5, 7))) + 1;
+  if (monthSpan > 60) context.addIssue({ code: z.ZodIssueCode.custom, path: ["to"], message: "查询跨度不能超过 60 个月" });
 });
 export const DashboardTrendPointSchema = z.object({ month: z.string(), submissions: z.number().int().nonnegative(), score: z.number() });
 export const DashboardStoreMonthlyRowSchema = z.object({
@@ -582,7 +594,8 @@ export const SubmissionDetailSchema = z.object({
   })).optional(),
   dishes: z.array(DishRecordSchema).optional(),
   receiptComparison: AdminReceiptComparisonSchema.optional(),
-  questions: z.array(z.object({ id: IdSchema, number: z.number().int(), text: z.string(), answer: z.enum(["scored", "unscored"]), issueRemark: z.string().optional(), previewUrls: z.array(z.string().url()).optional(), attachments: z.array(z.object({ id: IdSchema, type: z.enum(["image", "audio"]), previewUrl: z.string().url(), durationSeconds: z.number().optional() })).optional() })),
+  // 题目证据预览：无 evidence:read 或归档恢复中时 API 保留字段但返回 null（previewUrls 已按可用项过滤）。
+  questions: z.array(z.object({ id: IdSchema, number: z.number().int(), text: z.string(), answer: z.enum(["scored", "unscored"]), issueRemark: z.string().optional(), previewUrls: z.array(z.string().url()).optional(), attachments: z.array(z.object({ id: IdSchema, type: z.enum(["image", "audio"]), previewUrl: z.string().url().nullable(), durationSeconds: z.number().optional() })).optional() })),
   auditLogs: z.array(z.object({ id: IdSchema, createdAt: z.string(), actorName: z.string(), actionLabel: z.string() })).optional(),
 });
 

@@ -195,6 +195,21 @@ describe.sequential("questionnaire question management", () => {
     await app.close();
   });
 
+  test("PATCH returns the resequenced number and the persisted evidence limits", async () => {
+    const { app, headers } = await adminApp();
+    const versionId = await createDraft(app, headers, interleaved());
+    const target = (await listQuestions(app, headers, versionId)).find((row) => row.text === "环境题一");
+    const patched = await app.inject({ method: "PATCH", url: `/api/admin/questionnaire-versions/${versionId}/questions/${target.id}`, headers: { ...headers, "idempotency-key": uuidv7() }, payload: { revision: target.revision, enabled: false, evidence: { evidenceRequired: true, imageRequired: true, audioRequired: true, imageMaxCount: 7, audioMaxDurationSeconds: 22 } } });
+    expect(patched.statusCode, patched.body).toBe(200);
+    // 停用后重排：启用题在前（服务题一、环境题二），停用的环境题一落到第 3 号。
+    expect(patched.json().question).toMatchObject({ number: 3, enabled: false, evidence: { evidenceRequired: true, imageRequired: true, audioRequired: true, imageMaxCount: 7, audioMaxDurationSeconds: 22 } });
+    const stored = await pool.query("SELECT q.question_number,e.evidence_required,e.image_required,e.audio_required,e.image_max_count,e.audio_max_duration_seconds FROM questions q JOIN question_evidence_requirements e ON e.question_id=q.id WHERE q.id=$1", [target.id]);
+    expect(stored.rows[0]).toMatchObject({ question_number: 3, evidence_required: true, image_required: true, audio_required: true, image_max_count: 7, audio_max_duration_seconds: 22 });
+    const listed = (await listQuestions(app, headers, versionId)).find((row) => row.id === target.id);
+    expect(listed).toMatchObject({ number: 3, evidence: { imageMaxCount: 7, audioMaxDurationSeconds: 22 } });
+    await app.close();
+  });
+
   test("rejects deleting a question that already has answers, but allows disabling", async () => {
     const { app, headers } = await adminApp();
     const versionId = await createDraft(app, headers, interleaved());

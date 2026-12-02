@@ -1,5 +1,5 @@
 import { writeAudit } from "../audit.js";
-import { assertStoreCovered, hasFullScope } from "../auth/authorization.js";
+import { hasFullScope } from "../auth/authorization.js";
 import { CampaignCleanupConfirmSchema, SecureUuidSchema } from "../../../../packages/contracts/index.js";
 import { uuidv7 } from "../ids.js";
 
@@ -9,7 +9,7 @@ import { uuidv7 } from "../ids.js";
 // 事务内重查状态/版本/引用（与既有写者一致锁 campaign 行）防竞态；审计日志保留；
 // 对象存储文件只入队 object_cleanup_jobs，由既有 worker 在事务提交后异步删除，
 // 绝不在 API 事务内做远程/本地文件删除。无批量清理端点：一次只处理显式选定的一个任务。
-const businessError = (code, message, statusCode = 422, options = {}) => Object.assign(new Error(message), { code, statusCode, ...options });
+const businessError = (code, message, statusCode = 422, options = {}) => Object.assign(new Error(message), { code, statusCode, isBusinessError: true, ...options });
 
 // 作用域子查询：指派集合 → 作答集合，全部删除语句按「先子后父」引用这两层。
 const ASSIGNMENT_IDS = "SELECT id FROM audit_assignments WHERE campaign_id=$1";
@@ -100,8 +100,10 @@ export function registerCampaignCleanupRoutes(app, { pool }) {
   const requireCleanupAdmin = async (request, write) => {
     if (!app.jundeAuth.configured) throw businessError("AUTH_NOT_CONFIGURED", "认证服务暂未配置", 503, { retryable: true });
     const session = write ? await app.jundeAuth.adminSession(request, "campaign:manage") : await app.jundeAuth.adminReadSession(request, "campaign:manage");
-    const role = await pool.query(`SELECT r.code FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = $1 AND ur.revoked_at IS NULL ORDER BY r.code LIMIT 1`, [session.user_id]);
-    if (role.rows[0]?.code !== "super_admin") throw businessError("CLEANUP_FORBIDDEN", "只有超级管理员可以清理任务测试数据", 403);
+    // 用 EXISTS 判断任一有效角色为 super_admin：多角色用户（如 super_admin+inspector）按字母序
+    // 取首个角色会是 inspector，旧 ORDER BY r.code LIMIT 1 会误拒。preview 与 cleanup 共用此入口。
+    const role = await pool.query(`SELECT 1 FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = $1 AND ur.revoked_at IS NULL AND r.code = 'super_admin' LIMIT 1`, [session.user_id]);
+    if (!role.rows[0]) throw businessError("CLEANUP_FORBIDDEN", "只有超级管理员可以清理任务测试数据", 403);
     return session;
   };
 
@@ -131,7 +133,8 @@ export function registerCampaignCleanupRoutes(app, { pool }) {
       const campaign = await client.query(`SELECT c.*,s.name store_name FROM audit_campaigns c JOIN stores s ON s.id = c.store_id WHERE c.id = $1 FOR UPDATE OF c`, [id]);
       if (!campaign.rows[0]) throw businessError("CAMPAIGN_NOT_FOUND", "探店任务不存在", 404);
       const row = campaign.rows[0];
-      if (!hasFullScope(session.scopes)) await assertStoreCovered(client, session.scopes, row.store_id, () => { throw businessError("SCOPE_FORBIDDEN", "该数据不在你的管理范围内", 403); });
+      // 与 preview 同一范围口径：清理是高风险动作，要求全范围，不接受「范围内可清理」的宽口径。
+      if (!hasFullScope(session.scopes)) throw businessError("SCOPE_FORBIDDEN", "该数据不在你的管理范围内", 403);
       // 竞态守卫：FOR UPDATE 已挡住并发取消/发布/编辑；再校验版本与逐字确认名称。
       if (Number(row.revision) !== body.revision) throw businessError("REVISION_CONFLICT", "任务状态已变化，请刷新预览后重新确认", 409);
       if (!["cancelled", "draft"].includes(row.status)) throw businessError("CAMPAIGN_CLEANUP_NOT_ALLOWED", "任务尚未整体取消：请先在任务列表使用「整体取消」", 409);

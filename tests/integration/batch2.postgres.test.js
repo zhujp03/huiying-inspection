@@ -254,9 +254,11 @@ describe.sequential("PostgreSQL Batch 2 constraints", () => {
     const dishes = await app.inject({ method: "PUT", url: `/api/admin/assignments/${assignment.json().id}/dish-requirements`, headers: { ...headers, "idempotency-key": uuidv7() }, payload: { revision: assignment.json().revision, items: [{ plannedName: "招牌菜", quantity: 2, required: true, allowSubstitution: false }] } });
     expect(dishes.statusCode, dishes.body).toBe(200);
     expect((await pool.query("SELECT budget_limit_cents FROM audit_assignments WHERE id=$1", [assignment.json().id])).rows[0].budget_limit_cents).toBe(1234);
-    const published = await app.inject({ method: "POST", url: `/api/admin/campaigns/${campaign.id}/publish`, headers: { ...headers, "idempotency-key": uuidv7() }, payload: { revision: 1 } });
+    // 保存必点菜会递增父任务 revision，发布按最新 revision 提交。
+    const campaignRevision = Number((await pool.query("SELECT revision FROM audit_campaigns WHERE id=$1", [campaign.id])).rows[0].revision);
+    const published = await app.inject({ method: "POST", url: `/api/admin/campaigns/${campaign.id}/publish`, headers: { ...headers, "idempotency-key": uuidv7() }, payload: { revision: campaignRevision } });
     expect(published.statusCode, published.body).toBe(200);
-    expect(published.json().campaign).toMatchObject({ status: "published", revision: 2, assignmentCount: 1 });
+    expect(published.json().campaign).toMatchObject({ status: "published", revision: campaignRevision + 1, assignmentCount: 1 });
     const assigned = await pool.query("SELECT status FROM audit_assignments WHERE id=$1", [assignment.json().id]);
     expect(assigned.rows[0].status).toBe("assigned");
     await app.close();
@@ -281,7 +283,15 @@ describe.sequential("PostgreSQL Batch 2 constraints", () => {
     const current = await createExecutableAssignment(app, headers, versionId, userId, regionId);
     const cancelled = await app.inject({ method: "POST", url: `/api/admin/assignments/${current.assignmentId}/cancel`, headers: { ...headers, "idempotency-key": uuidv7() }, payload: { revision: current.assignmentRevision, reason: "探店员临时无法到店" } });
     expect(cancelled.statusCode, cancelled.body).toBe(200);
-    expect(cancelled.json()).toMatchObject({ assignment: { status: "cancelled" }, campaign: { status: "completed" } });
+    // 逐条取消全部指派（0 条 submitted）→ 父任务 cancelled（不是 completed），且取消元数据齐全。
+    expect(cancelled.json()).toMatchObject({ assignment: { status: "cancelled" }, campaign: { status: "cancelled" } });
+    const campaignRow = await pool.query("SELECT status,cancelled_at,cancelled_by,cancel_reason FROM audit_campaigns WHERE id=$1", [current.campaignId]);
+    expect(campaignRow.rows[0]).toMatchObject({ status: "cancelled", cancelled_by: userId, cancel_reason: "探店员临时无法到店" });
+    expect(campaignRow.rows[0].cancelled_at).toBeTruthy();
+    // 父任务已是整体取消态，cleanup-preview 不再被 CAMPAIGN_NOT_CANCELLED 阻断。
+    const preview = await app.inject({ method: "GET", url: `/api/admin/campaigns/${current.campaignId}/cleanup-preview`, headers: { cookie: headers.cookie } });
+    expect(preview.statusCode, preview.body).toBe(200);
+    expect(preview.json().blockers.map((blocker) => blocker.code)).not.toContain("CAMPAIGN_NOT_CANCELLED");
     await app.close();
   });
 

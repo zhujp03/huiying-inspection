@@ -3,6 +3,9 @@
 import { performance } from "node:perf_hooks";
 
 const buckets = [0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10];
+// 数据库派生指标 15 秒单飞缓存：并发抓取共享同一次在途查询，避免 /metrics 打爆连接池。
+const DB_CACHE_TTL_MS = 15000;
+const dbCache = new WeakMap();
 
 export function createMetrics() {
   const counters = new Map();   // key: `${name}${labelsJSON}` → count
@@ -42,34 +45,67 @@ export function createMetrics() {
   return Object.freeze({ inc, observe, requestStart, requestEnd, serialise });
 }
 
+// Prometheus 标签值转义：反斜杠、双引号、换行（顺序不能反，否则二次转义）。
+const escapeLabel = (value) => String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n");
+const formatLabels = (labels) => Object.entries(labels).map(([key, value]) => `${key}="${escapeLabel(value)}"`).join(",");
+const formatValue = (value) => (typeof value === "number" && Number.isInteger(value) ? String(value) : Number(value).toFixed(6));
+
 const push = (lines, name, type, help, samples) => {
   lines.push(`# TYPE ${name} ${type}`);
   if (help) lines.push(`# HELP ${name} ${help}`);
   for (const [labels, value] of samples) {
-    const labelText = Object.entries(labels).map(([key, value]) => `${key}="${String(value).replace(/"/g, "\\\"")}"`).join(",");
-    lines.push(`${name}${labelText ? `{${labelText}}` : ""} ${typeof value === "number" && Number.isInteger(value) ? value : Number(value).toFixed(6)}`);
+    const labelText = formatLabels(labels);
+    lines.push(`${name}${labelText ? `{${labelText}}` : ""} ${formatValue(value)}`);
   }
 };
+
+// 标准 histogram 三件套：TYPE 声明家族名，bucket 按 le 升序且 +Inf 最后，sum/count 与 bucket 同标签集。
+const pushHistogram = (lines, name, help, samples) => {
+  lines.push(`# TYPE ${name} histogram`);
+  if (help) lines.push(`# HELP ${name} ${help}`);
+  for (const [labels, entry] of samples) {
+    const base = Object.keys(labels).length ? `{${formatLabels(labels)}}` : "";
+    for (let index = 0; index < buckets.length; index += 1) lines.push(`${name}_bucket{${formatLabels({ ...labels, le: String(buckets[index]) })}} ${entry.buckets[index]}`);
+    lines.push(`${name}_bucket{${formatLabels({ ...labels, le: "+Inf" })}} ${entry.count}`);
+    lines.push(`${name}_sum${base} ${formatValue(entry.sum)}`);
+    lines.push(`${name}_count${base} ${entry.count}`);
+  }
+};
+
+async function loadDatabaseMetrics(pool) {
+  const submissionStates = await pool.query("SELECT status, count(*)::int count FROM idempotency_keys WHERE scope='questionnaire_submit' GROUP BY status");
+  const ocrQueue = await pool.query("SELECT status, count(*)::int count FROM receipt_ocr_jobs WHERE status IN ('queued','processing') GROUP BY status");
+  const ocrAge = await pool.query("SELECT COALESCE(EXTRACT(EPOCH FROM max(now()-created_at)), 0) age_seconds FROM receipt_ocr_jobs WHERE status IN ('queued','processing')");
+  // now() - max(时间) 才是「最近一次」的年龄；max(now() - 时间) 取的是最旧一次。
+  const backups = await pool.query("SELECT EXTRACT(EPOCH FROM (now() - max(completed_at))) age_seconds FROM system_job_runs WHERE job='database_backup'");
+  const retentionLag = await pool.query("SELECT EXTRACT(EPOCH FROM (now() - max(completed_at))) lag_seconds FROM system_job_runs WHERE job='retention'");
+  const heartbeat = await pool.query("SELECT EXTRACT(EPOCH FROM (now() - max(heartbeat_at))) age_seconds FROM system_job_runs WHERE job='worker_heartbeat'");
+  return { submissionStates, ocrQueue, ocrAge, backups, retentionLag, heartbeat };
+}
+
+async function databaseMetrics(pool, metrics) {
+  if (!metrics) return loadDatabaseMetrics(pool);
+  let cache = dbCache.get(metrics);
+  if (!cache) {
+    cache = { at: 0, pending: null, data: null };
+    dbCache.set(metrics, cache);
+  }
+  if (cache.data && Date.now() - cache.at < DB_CACHE_TTL_MS) return cache.data;
+  if (cache.pending) return cache.pending;
+  cache.pending = loadDatabaseMetrics(pool).then(
+    (data) => { cache.data = data; cache.at = Date.now(); cache.pending = null; return data; },
+    (error) => { cache.pending = null; throw error; },
+  );
+  return cache.pending;
+}
 
 export async function renderMetrics({ pool, metrics, startedAt }) {
   const lines = [];
   const serialised = metrics.serialise();
   const counterSamples = Object.entries(serialised.counters).map(([labelsJSON, value]) => [JSON.parse(labelsJSON), value]);
   push(lines, "http_requests_total", "counter", "HTTP requests by status class and route", counterSamples);
-  const histogramSamples = [];
-  const summarySamples = [];
-  for (const [labelsJSON, entry] of Object.entries(serialised.histograms)) {
-    const labels = JSON.parse(labelsJSON);
-    histogramSamples.push([{ ...labels, le: "+Inf" }, entry.count]);
-    for (let index = 0; index < buckets.length; index += 1) histogramSamples.push([{ ...labels, le: String(buckets[index]) }, entry.buckets[index]]);
-    summarySamples.push([{ ...labels, quantile: "0.5" }, entry.buckets.length ? summaryQuantile(entry, 0.5) : 0]);
-    summarySamples.push([{ ...labels, quantile: "0.95" }, entry.buckets.length ? summaryQuantile(entry, 0.95) : 0]);
-    summarySamples.push([{ ...labels, quantile: "0.99" }, entry.buckets.length ? summaryQuantile(entry, 0.99) : 0]);
-    summarySamples.push([{ ...labels }, entry.sum]);
-    summarySamples.push([{ ...labels }, entry.count]);
-  }
-  push(lines, "http_request_duration_seconds_bucket", "histogram", "HTTP latency buckets", histogramSamples);
-  push(lines, "http_request_duration_seconds", "summary", "HTTP latency summary (seconds)", summarySamples);
+  const histogramSamples = Object.entries(serialised.histograms).map(([labelsJSON, entry]) => [JSON.parse(labelsJSON), entry]);
+  pushHistogram(lines, "http_request_duration_seconds", "HTTP latency buckets", histogramSamples);
   const memory = process.memoryUsage();
   push(lines, "process_rss_bytes", "gauge", "Process resident set size", [[{}, memory.rss]]);
   push(lines, "process_heap_used_bytes", "gauge", "V8 heap used", [[{}, memory.heapUsed]]);
@@ -77,42 +113,24 @@ export async function renderMetrics({ pool, metrics, startedAt }) {
   push(lines, "event_loop_delay_seconds", "gauge", "Event loop delay (sampled per scrape)", [[{}, eventLoopDelay]]);
   push(lines, "process_uptime_seconds", "gauge", "Process uptime", [[{}, process.uptime()]]);
   if (pool) {
-    const poolStats = { waitingCount: pool.waiting || 0, idleCount: pool.idle || 0, totalCount: pool.total || 0 };
+    // node-postgres 的真实属性名是 waitingCount/idleCount/totalCount（waiting/idle/total 不存在）。
+    const poolStats = { waitingCount: pool.waitingCount ?? 0, idleCount: pool.idleCount ?? 0, totalCount: pool.totalCount ?? 0 };
     push(lines, "database_pool_waiting_count", "gauge", "Connections waiting for a pool slot", [[{}, poolStats.waitingCount]]);
     push(lines, "database_pool_idle_count", "gauge", "Idle pooled connections", [[{}, poolStats.idleCount]]);
     push(lines, "database_pool_total_count", "gauge", "Total pooled connections", [[{}, poolStats.totalCount]]);
     try {
-      const submissionStates = await pool.query("SELECT status, count(*)::int count FROM idempotency_keys WHERE scope='questionnaire_submit' GROUP BY status");
-      push(lines, "submissions_total", "gauge", "Submission idempotency states", submissionStates.rows.map((row) => [{ status: row.status }, row.count]));
-      const ocrQueue = await pool.query("SELECT status, count(*)::int count FROM receipt_ocr_jobs WHERE status IN ('queued','processing') GROUP BY status");
-      push(lines, "ocr_queue_depth", "gauge", "OCR queue depth by status", ocrQueue.rows.map((row) => [{ status: row.status }, row.count]));
-      const ocrAge = await pool.query("SELECT COALESCE(EXTRACT(EPOCH FROM max(now()-created_at)), 0) age_seconds FROM receipt_ocr_jobs WHERE status IN ('queued','processing')");
-      push(lines, "ocr_queue_oldest_age_seconds", "gauge", "Oldest OCR job age", [[{}, ocrAge.rows[0]?.age_seconds || 0]]);
-      const backups = await pool.query("SELECT max(completed_at) completed_at FROM system_job_runs WHERE job='database_backup'");
-      const backupAge = backups.rows[0]?.completed_at ? (Date.now() - new Date(backups.rows[0].completed_at).getTime()) / 1000 : -1;
-      push(lines, "backup_age_seconds", "gauge", "Age of latest database backup (-1 when never)", [[{}, backupAge]]);
-      const retentionLag = await pool.query("SELECT COALESCE(EXTRACT(EPOCH FROM max(now()-completed_at)), -1) lag_seconds FROM system_job_runs WHERE job='retention'");
-      push(lines, "retention_lag_seconds", "gauge", "Seconds since last retention run", [[{}, retentionLag.rows[0]?.lag_seconds || -1]]);
-      const heartbeat = await pool.query("SELECT COALESCE(EXTRACT(EPOCH FROM max(now()-heartbeat_at)), -1) age_seconds FROM system_job_runs WHERE job='worker_heartbeat'");
-      push(lines, "worker_heartbeat_age_seconds", "gauge", "Seconds since worker heartbeat", [[{}, heartbeat.rows[0]?.age_seconds || -1]]);
+      const db = await databaseMetrics(pool, metrics);
+      push(lines, "submissions_total", "gauge", "Submission idempotency states", db.submissionStates.rows.map((row) => [{ status: row.status }, row.count]));
+      push(lines, "ocr_queue_depth", "gauge", "OCR queue depth by status", db.ocrQueue.rows.map((row) => [{ status: row.status }, row.count]));
+      push(lines, "ocr_queue_oldest_age_seconds", "gauge", "Oldest OCR job age", [[{}, db.ocrAge.rows[0]?.age_seconds ?? 0]]);
+      push(lines, "backup_age_seconds", "gauge", "Age of latest database backup (-1 when never)", [[{}, db.backups.rows[0]?.age_seconds ?? -1]]);
+      push(lines, "retention_lag_seconds", "gauge", "Seconds since last retention run", [[{}, db.retentionLag.rows[0]?.lag_seconds ?? -1]]);
+      push(lines, "worker_heartbeat_age_seconds", "gauge", "Seconds since worker heartbeat", [[{}, db.heartbeat.rows[0]?.age_seconds ?? -1]]);
     } catch { push(lines, "database_metrics_unavailable", "gauge", "Database-derived metrics unavailable", [[{}, 1]]); }
   }
   lines.push(`# junde_api_started_seconds ${Math.floor(startedAt / 1000)}`);
   return lines.join("\n") + "\n";
 }
-
-const summaryQuantile = (entry, q) => {
-  const total = entry.count;
-  const target = total * q;
-  for (let index = 0; index < buckets.length; index += 1) {
-    if (entry.buckets[index] >= target) {
-      const lower = index === 0 ? 0 : buckets[index - 1];
-      const upper = buckets[index];
-      return lower + (upper - lower) * 0.5;
-    }
-  }
-  return buckets.at(-1);
-};
 
 const measureEventLoopDelay = () => new Promise((resolve) => {
   const started = performance.now();

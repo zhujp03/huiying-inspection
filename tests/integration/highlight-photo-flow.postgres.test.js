@@ -410,11 +410,18 @@ describe.sequential("highlight photo flow (2026-10 survey UX)", () => {
     const completeFail = await failingApp.inject({ method: "POST", url: `/api/questionnaires/secret/drafts/${attemptId}/highlights/${highlightId}/photo-uploads/${init.json().attachmentId}/complete`, headers, payload: { fileMeta: meta, revision: init.json().revision } });
     expect(completeFail.statusCode).toBe(422);
     expect((await pool.query("SELECT status FROM other_record_highlight_photos WHERE id=$1", [init.json().attachmentId])).rows[0].status).toBe("failed");
-    // 2) 同 client_file_id 重新 init：failed 复位为 uploading 并重发凭据（真正的重试路径）
+    // 2) 同 client_file_id 重新 init：failed 复位为 uploading 并重发凭据（真正的重试路径）。
+    //    复位必须轮换 storage_key/upload_nonce（本地 fs.link 一次性占位/COS 旧对象不被覆盖），旧对象入清理队列。
+    const failedRow = (await pool.query("SELECT storage_key,upload_nonce FROM other_record_highlight_photos WHERE id=$1", [init.json().attachmentId])).rows[0];
     const retryInit = await app.inject({ method: "POST", url: `/api/questionnaires/secret/drafts/${attemptId}/highlights/${highlightId}/photo-uploads`, headers, payload: { fileMeta: meta, revision: await revisionNow() } });
     expect(retryInit.statusCode, retryInit.body).toBe(200);
     expect(retryInit.json().photo.status).toBe("uploading");
     expect(retryInit.json().uploadTarget).toBeTruthy();
+    const revivedRow = (await pool.query("SELECT storage_key,upload_nonce FROM other_record_highlight_photos WHERE id=$1", [init.json().attachmentId])).rows[0];
+    expect(revivedRow.storage_key).not.toBe(failedRow.storage_key);
+    expect(revivedRow.upload_nonce).not.toBe(failedRow.upload_nonce);
+    expect(retryInit.json().uploadTarget.formData.key).toBe(revivedRow.storage_key);
+    expect((await pool.query("SELECT storage_key,status FROM object_cleanup_jobs WHERE attachment_id=$1", [init.json().attachmentId])).rows).toEqual([{ storage_key: failedRow.storage_key, status: "queued" }]);
     // 坏元数据（size 不一致）→ 409 冲突
     const badMeta = { ...meta, sizeBytes: meta.sizeBytes + 1 };
     const badInit = await app.inject({ method: "POST", url: `/api/questionnaires/secret/drafts/${attemptId}/highlights/${highlightId}/photo-uploads`, headers, payload: { fileMeta: badMeta, revision: await revisionNow() } });
@@ -566,7 +573,7 @@ describe.sequential("highlight photo flow (2026-10 survey UX)", () => {
     // 租约存续：init 绝不发新可写目标（防重试直传覆盖被校验对象）
     const blockedInit = await app.inject({ method: "POST", url: `/api/questionnaires/secret/drafts/${attemptId}/highlights/${highlightId}/photo-uploads`, headers, payload: { fileMeta: meta, revision: await revisionNow() } });
     expect(blockedInit.statusCode).toBe(409);
-    expect(blockedInit.json().error.code).toBe("HIGHLIGHT_VERIFY_PENDING");
+    expect(blockedInit.json().error.code).toBe("HIGHLIGHT_PHOTO_UPLOAD_IN_PROGRESS");
     expect(blockedInit.json().error.retryable).toBe(true);
     // 租约到期：init 恢复可签发（200，uploading 重发目标）
     await pool.query("UPDATE other_record_highlight_photos SET verification_lease_expires_at=now()-INTERVAL '1 second',verification_locked_by=NULL WHERE id=$1", [attachmentId]);

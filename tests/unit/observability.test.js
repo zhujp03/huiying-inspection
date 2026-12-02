@@ -36,4 +36,18 @@ describe("observability endpoints", () => {
     expect(body).not.toMatch(/password|smsCode|captchaTicket|storage_key|authorization/i);
     await app.close();
   });
+
+  it("labels matched routes by template and unmatched routes as __unmatched__", async () => {
+    const app = buildApp({ config, pool: null, logger: false });
+    await app.ready();
+    await app.inject({ method: "GET", url: "/live" });
+    const rawUnmatched = "/definitely-not-a-route-high-cardinality";
+    await app.inject({ method: "GET", url: rawUnmatched });
+    const metrics = await app.inject({ method: "GET", url: "/metrics" });
+    const body = metrics.body;
+    expect(body).toContain('route="/live"');
+    expect(body).toContain('route="__unmatched__"');
+    expect(body).not.toContain(rawUnmatched);
+    await app.close();
+  });
 });

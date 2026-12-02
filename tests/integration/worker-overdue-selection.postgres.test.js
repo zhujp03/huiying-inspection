@@ -1,4 +1,5 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
+import { randomUUID } from "node:crypto";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import pg from "pg";
 import { createPasswordService } from "../../apps/api/src/auth/passwords.js";
 import { encrypt, hmac, normalizePhone } from "../../apps/api/src/auth/crypto.js";
@@ -24,9 +25,10 @@ async function seedSelectionWorld() {
   const passwordHash = await passwords.hash("A-secure-pass");
   const encryptionKey = Buffer.from(Buffer.alloc(32, 7).toString("base64"), "base64");
   const userId = uuidv7();
+  const userId2 = uuidv7();
   await pool.query(`INSERT INTO users (id,username_display,username_normalized,display_name,phone_ciphertext,phone_lookup_hmac,phone_verified_at,password_hash,status)
-    VALUES ($1,'WorkerBot','workerbot','测试用户',$2,$3,now(),$4,'approved_active')`,
-    [userId, encrypt(encryptionKey, normalizePhone("13700000000")), hmac(Buffer.alloc(32, 7).toString("base64"), normalizePhone("13700000000")), passwordHash]);
+    VALUES ($1,'WorkerBot','workerbot','测试用户',$2,$3,now(),$4,'approved_active'),($5,'WorkerBotTwo','workerbottwo','测试用户二',$6,$7,now(),$4,'approved_active')`,
+    [userId, encrypt(encryptionKey, normalizePhone("13700000000")), hmac(Buffer.alloc(32, 7).toString("base64"), normalizePhone("13700000000")), passwordHash, userId2, encrypt(encryptionKey, normalizePhone("13700000001")), hmac(Buffer.alloc(32, 7).toString("base64"), normalizePhone("13700000001"))]);
   const provinceId = uuidv7(); const cityId = uuidv7(); const regionId = uuidv7(); const storeId = uuidv7();
   await pool.query("INSERT INTO regions (id,name,code,level) VALUES ($1,'上海市','310000',1)", [provinceId]);
   await pool.query("INSERT INTO regions (id,name,code,parent_id,level) VALUES ($1,'市辖区','310100',$2,2)", [cityId, provinceId]);
@@ -35,10 +37,10 @@ async function seedSelectionWorld() {
   const templateId = uuidv7(); const versionId = uuidv7();
   await pool.query("INSERT INTO questionnaire_templates (id,name,mode,created_by) VALUES ($1,'选择测试问卷','secret',$2)", [templateId, userId]);
   await pool.query("INSERT INTO questionnaire_versions (id,template_id,version_number,status,created_by,published_by,published_at) VALUES ($1,$2,1,'published',$3,$3,now())", [versionId, templateId, userId]);
-  return { userId, storeId, versionId };
+  return { userId, userId2, storeId, versionId };
 }
 
-async function seedCampaignWithAssignment(world, { index, createdAtMs, campaignStatus, assignmentStatus, questionnaireDeadlineAt }) {
+async function seedCampaignWithAssignment(world, { index, createdAtMs, campaignStatus, assignmentStatus, questionnaireDeadlineAt, inspectorId = world.userId }) {
   // uuidv7 时间有序：createdAtMs 各差 1ms 保证 id 全序确定，占位组在前、需推进者在最后。
   const campaignId = uuidv7(createdAtMs);
   const assignmentId = uuidv7(createdAtMs);
@@ -47,7 +49,7 @@ async function seedCampaignWithAssignment(world, { index, createdAtMs, campaignS
     [campaignId, `WC-C-${index}`, world.storeId, campaignStatus, world.userId]);
   await pool.query(`INSERT INTO audit_assignments (id,business_no,campaign_id,inspector_id,questionnaire_version_id,task_type,starts_at,due_at,budget_limit_cents,status,created_by,questionnaire_deadline_at,started_at)
     VALUES ($1,$2,$3,$4,$5,'secret',now()-interval '2 hours',now()-interval '1 hour',0,$6,$7,$8,$9)`,
-    [assignmentId, `WC-A-${index}`, campaignId, world.userId, world.versionId, assignmentStatus, world.userId,
+    [assignmentId, `WC-A-${index}`, campaignId, inspectorId, world.versionId, assignmentStatus, world.userId,
       questionnaireDeadlineAt, assignmentStatus === "in_progress" ? new Date() : null]);
   return campaignId;
 }
@@ -76,6 +78,21 @@ async function runWorkerSelectionSql(limit = 100) {
   const client = await pool.connect();
   try { return await selectOverdueCampaigns(client, limit); }
   finally { client.release(); }
+}
+
+// 聚合规则用例：直接构造 terminal 指派状态（cancelled 必须带齐 cancelled_* 列以满足 CHECK）。
+async function seedTerminalCampaign(world, { campaignStatus, assignments }) {
+  const campaignId = uuidv7();
+  await pool.query(`INSERT INTO audit_campaigns (id,business_no,name,store_id,starts_at,due_at,status,created_by)
+    VALUES ($1,$2,'聚合场景任务',$3,now()-interval '2 hours',now()+interval '1 hour',$4,$5)`,
+    [campaignId, `AGG-C-${randomUUID().slice(0, 8)}`, world.storeId, campaignStatus, world.userId]);
+  for (const [index, item] of assignments.entries()) {
+    const assignmentId = uuidv7();
+    await pool.query(`INSERT INTO audit_assignments (id,business_no,campaign_id,inspector_id,questionnaire_version_id,task_type,starts_at,due_at,budget_limit_cents,status,created_by,cancelled_at,cancelled_by,cancel_reason)
+      VALUES ($1,$2,$3,$4,$5,'secret',now()-interval '2 hours',now()+interval '1 hour',0,$6,$7,CASE WHEN $6='cancelled' THEN now() ELSE NULL END,CASE WHEN $6='cancelled' THEN $7::uuid ELSE NULL END,CASE WHEN $6='cancelled' THEN '测试取消' ELSE NULL END)`,
+      [assignmentId, `AGG-A-${index}-${randomUUID().slice(0, 8)}`, campaignId, item.inspectorId, world.versionId, item.status, world.userId]);
+  }
+  return campaignId;
 }
 
 describe.sequential("worker overdue selection", () => {
@@ -129,5 +146,60 @@ describe.sequential("worker overdue selection", () => {
       expect(persisted.rows[0].assignment_status).toBe("overdue");
       expect(persisted.rows[0].campaign_status).toBe("in_progress");
     } finally { client.release(); }
+  });
+
+  test("all assignments cancelled with none submitted aggregates the campaign to cancelled", async () => {
+    const world = await seedSelectionWorld();
+    const campaignId = await seedTerminalCampaign(world, { campaignStatus: "in_progress", assignments: [{ inspectorId: world.userId, status: "cancelled" }] });
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const result = await advanceCampaignOverdue(client, campaignId);
+      await client.query("COMMIT");
+      expect(result.campaign.status).toBe("cancelled");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally { client.release(); }
+    expect((await pool.query("SELECT status FROM audit_campaigns WHERE id=$1", [campaignId])).rows[0].status).toBe("cancelled");
+  });
+
+  test("a submitted assignment keeps the all-terminal campaign completed", async () => {
+    const world = await seedSelectionWorld();
+    const campaignId = await seedTerminalCampaign(world, { campaignStatus: "in_progress", assignments: [{ inspectorId: world.userId, status: "submitted" }, { inspectorId: world.userId2, status: "cancelled" }] });
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const result = await advanceCampaignOverdue(client, campaignId);
+      await client.query("COMMIT");
+      expect(result.campaign.status).toBe("completed");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally { client.release(); }
+    expect((await pool.query("SELECT status FROM audit_campaigns WHERE id=$1", [campaignId])).rows[0].status).toBe("completed");
+  });
+
+  test("judges overdue by the database clock instead of the node clock", async () => {
+    const world = await seedSelectionWorld();
+    const campaignId = await seedTerminalCampaign(world, { campaignStatus: "published", assignments: [{ inspectorId: world.userId, status: "assigned" }] });
+    // 指派 due_at 取“库时钟 10 分钟后”：Node 时钟前拨 1 小时后，旧实现会误判逾期。
+    await pool.query("UPDATE audit_assignments SET due_at=now()+interval '10 minutes' WHERE campaign_id=$1", [campaignId]);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(Date.now() + 3_600_000));
+    try {
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        const result = await advanceCampaignOverdue(client, campaignId);
+        await client.query("COMMIT");
+        expect(result.assignments[0].status).toBe("assigned");
+        expect(result.campaign.status).toBe("published");
+      } finally { client.release(); }
+    } finally {
+      vi.useRealTimers();
+    }
+    const persisted = await pool.query("SELECT a.status AS assignment_status,c.status AS campaign_status FROM audit_assignments a JOIN audit_campaigns c ON c.id=a.campaign_id WHERE c.id=$1", [campaignId]);
+    expect(persisted.rows[0]).toMatchObject({ assignment_status: "assigned", campaign_status: "published" });
   });
 });

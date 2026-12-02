@@ -137,6 +137,13 @@ const requiredProduction = (config, name, value, message = null) => {
 export function loadConfig(environment = process.env) {
   const config = ConfigSchema.parse(environment);
 
+  // 公开 Origin 统一去尾斜杠：CORS 精确比较与客户端拼接只接受规范来源；
+  // 显式配置与 RENDER_EXTERNAL_URL 派生值同源归一，校验规则/必填性保持不变。
+  for (const key of ["PUBLIC_API_ORIGIN", "MINIAPP_API_BASE_URL", "ADMIN_ORIGIN", "WEB_ORIGIN"]) {
+    if (config[key]) config[key] = String(config[key]).replace(/\/+$/, "");
+  }
+  if (config.RENDER_EXTERNAL_URL) config.RENDER_EXTERNAL_URL = String(config.RENDER_EXTERNAL_URL).replace(/\/+$/, "");
+
   // 模型版本默认值按 provider 区分：记录 provider+模型保证历史 job 可复现
   // （paddle=PP-OCRv6_small；tencent=GeneralBasicOCR 固定模型族）。
   if (!config.OCR_MODEL_VERSION) {

@@ -122,4 +122,20 @@ describe.sequential("questionnaire creation", () => {
     expect(skippedPublish.statusCode).toBe(422);
     await app.close();
   });
+
+  test("copies the evidence image and audio limits into the new draft", async () => {
+    await seedAdmin(pool);
+    const app = buildApp({ config, pool, logger: false, providers });
+    const { cookie, csrf } = await adminHeaders(app);
+    const created = await app.inject({ method: "POST", url: "/api/admin/questionnaire-versions", headers: { cookie, "x-csrf-token": csrf, "idempotency-key": uuidv7() }, payload: { name: "证据上限问卷", questions: [{ number: 1, category: "environment", text: "拍照题", evidence: { evidenceRequired: true, imageRequired: true, audioRequired: true, imageMaxCount: 7, audioMaxDurationSeconds: 22 } }] } });
+    expect(created.statusCode, created.body).toBe(201);
+    const versionId = created.json().version.id;
+    const published = await app.inject({ method: "POST", url: `/api/admin/questionnaire-versions/${versionId}/publish`, headers: { cookie, "x-csrf-token": csrf, "idempotency-key": uuidv7() }, payload: { revision: 0 } });
+    expect(published.statusCode, published.body).toBe(200);
+    const copied = await app.inject({ method: "POST", url: `/api/admin/questionnaire-versions/${versionId}/copy`, headers: { cookie, "x-csrf-token": csrf, "idempotency-key": uuidv7() }, payload: {} });
+    expect(copied.statusCode, copied.body).toBe(201);
+    const copiedEvidence = await pool.query("SELECT e.* FROM questions q JOIN question_evidence_requirements e ON e.question_id=q.id WHERE q.version_id=$1", [copied.json().version.id]);
+    expect(copiedEvidence.rows[0]).toMatchObject({ evidence_required: true, image_required: true, audio_required: true, image_max_count: 7, audio_max_duration_seconds: 22 });
+    await app.close();
+  });
 });

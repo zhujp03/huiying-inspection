@@ -5,7 +5,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { buildApp } from "../../apps/api/src/app.js";
@@ -19,7 +19,8 @@ const PNG_BYTES = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
 const PNG_BYTES_ALT = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(56, 0x99)]);
 // 最小 EBML 头（WebM/Matroska）：Chrome MediaRecorder 的真实录音都以此开头。
 const WEBM_BYTES = Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3]), Buffer.alloc(60, 0x33)]);
-const MP3_BYTES = Buffer.concat([Buffer.from("ID3", "ascii"), Buffer.alloc(61, 0x44)]);
+// 合法 MP3：ID3v2.3 头（标签体 0 字节）+ MPEG1 Layer III 帧同步。严格魔数闸要求标签后能落到真实帧。
+const MP3_BYTES = Buffer.concat([Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]), Buffer.from([0xff, 0xfb, 0x90, 0x64]), Buffer.alloc(57, 0x44)]);
 
 let root = "";
 const signingKey = "unit-local-signing-key-unit-local-signing-key";
@@ -188,6 +189,10 @@ describe.sequential("local storage provider", () => {
     await expect(provider.verifyObject({ key: garbage, uploadNonce: "nonce-garbage", expectedSizeBytes: 64, type: "image", declaredContentType: "image/png" })).rejects.toMatchObject({ code: "EVIDENCE_FILE_INVALID" });
     // nonce 不匹配：拒绝（等价 COS x-cos-meta-upload-nonce 复核）。
     await expect(provider.verifyObject({ key: webmKey, uploadNonce: "wrong-nonce", expectedSizeBytes: WEBM_BYTES.length, type: "audio", declaredContentType: "audio/webm" })).rejects.toMatchObject({ code: "EVIDENCE_UPLOAD_INVALID", statusCode: 422 });
+    // 声明类型严格匹配：PNG 冒充 image/jpeg 拒绝（旧两参口径仅按 image 放行），如实声明通过。
+    const pngAsJpeg = await put(provider.newObjectSuffix(), "nonce-strict", PNG_BYTES, "image/jpeg");
+    await expect(provider.verifyObject({ key: pngAsJpeg, uploadNonce: "nonce-strict", expectedSizeBytes: PNG_BYTES.length, type: "image", declaredContentType: "image/jpeg" })).rejects.toMatchObject({ code: "EVIDENCE_FILE_INVALID", statusCode: 422 });
+    await expect(provider.verifyObject({ key: pngAsJpeg, uploadNonce: "nonce-strict", expectedSizeBytes: PNG_BYTES.length, type: "image", declaredContentType: "image/png" })).resolves.toMatchObject({ sizeBytes: PNG_BYTES.length });
     await app.close();
   });
 
@@ -453,5 +458,86 @@ describe.sequential("local storage mount-parent readiness", () => {
     }
     await expect(provider.assertReady()).rejects.toMatchObject({ code: "LOCAL_STORAGE_MOUNT_MISSING" });
     expect(existsSync("/var/data")).toBe(false); // 绝不从 / 递归造挂载点
+  });
+});
+
+// 探针竞态、meta 原子写、GET 目录/符号链接逃逸的失败关闭。
+describe.sequential("local storage route hardening", () => {
+  beforeAll(async () => {
+    root = await mkdtemp(path.join(tmpdir(), "junde-local-hardening-"));
+  });
+  afterAll(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const signGet = (config, operation, key) => {
+    const expires = String(Math.floor(Date.now() / 1000) + 60);
+    const signature = objectGrantSignature(config, { operation, key, expires });
+    return `/api/local-storage/objects?operation=${operation}&key=${encodeURIComponent(key)}&expires=${expires}&signature=${signature}`;
+  };
+  const uploadJpeg = async (app, provider, key, nonce) => {
+    const target = provider.createPostTarget({ key, sizeBytes: JPEG_BYTES.length, uploadNonce: nonce, contentType: "image/jpeg" });
+    const response = await uploadRequest(app, target, { filename: "h.jpg", contentType: "image/jpeg", data: JPEG_BYTES });
+    expect(response.statusCode, response.body).toBe(204);
+  };
+
+  it("runs concurrent readiness probes without PID-name collisions or leftovers", async () => {
+    const config = loadConfig(localEnv());
+    const first = createStorageProvider(config);
+    const second = createStorageProvider(config);
+    await expect(Promise.all([...Array(8)].map(() => first.assertReady()).concat([second.assertReady()]))).resolves.toBeTruthy();
+    const leftovers = (await readdir(root)).filter((name) => name.startsWith(".mount-probe-") || name.startsWith(".ready-probe-"));
+    expect(leftovers).toEqual([]);
+    await expect(first.assertReady()).resolves.toBeUndefined(); // 短时缓存命中后仍可用
+  });
+
+  it("writes meta sidecars atomically with no temporary leftovers", async () => {
+    const config = loadConfig(localEnv());
+    const app = buildApp({ config, pool: null, logger: false });
+    const provider = createStorageProvider(config);
+    const keys = Array.from({ length: 6 }, (_, index) => `attempts/attempt-meta/question-evidence/aaaaaaaa-0000-7000-8000-00000000000${index}/${provider.newObjectSuffix()}`);
+    await Promise.all(keys.map((key, index) => uploadJpeg(app, provider, key, `nonce-meta-${index}`)));
+    const metaDir = path.join(root, "meta");
+    const metaEntries = await readdir(metaDir, { recursive: true });
+    const metaFiles = metaEntries.filter((name) => name.endsWith(".json"));
+    expect(metaFiles.length).toBeGreaterThanOrEqual(keys.length);
+    for (const name of metaFiles) {
+      const parsed = JSON.parse(await readFile(path.join(metaDir, name), "utf8"));
+      expect(parsed.sha256).toMatch(/^[0-9a-f]{64}$/);
+    }
+    expect(metaEntries.filter((name) => name.endsWith(".tmp"))).toEqual([]);
+    await app.close();
+  });
+
+  it("returns 404 (not 500) for directory keys and symlink escapes", async () => {
+    const config = loadConfig(localEnv());
+    const app = buildApp({ config, pool: null, logger: false });
+    const provider = createStorageProvider(config);
+    const dirKey = "attempts/attempt-dir/question-evidence/bbbbbbbb-0000-7000-8000-000000000001";
+    await uploadJpeg(app, provider, `${dirKey}/${provider.newObjectSuffix()}`, "nonce-dir");
+    const directoryResponse = await app.inject({ method: "GET", url: signGet(config, "preview", dirKey) });
+    expect(directoryResponse.statusCode).toBe(404);
+    expect(directoryResponse.json().error.code).toBe("STORAGE_OBJECT_MISSING");
+
+    const external = path.join(tmpdir(), `junde-outside-${provider.newObjectSuffix()}.jpg`);
+    await writeFile(external, JPEG_BYTES);
+    const linkKey = "attempts/attempt-dir/question-evidence/bbbbbbbb-0000-7000-8000-000000000002/link.jpg";
+    await mkdir(path.dirname(path.join(root, linkKey)), { recursive: true });
+    await symlink(external, path.join(root, linkKey));
+    try {
+      const escapeResponse = await app.inject({ method: "GET", url: signGet(config, "preview", linkKey) });
+      expect(escapeResponse.statusCode).toBe(404);
+      expect(escapeResponse.json().error.code).toBe("STORAGE_OBJECT_MISSING");
+    } finally {
+      await rm(external, { force: true });
+    }
+    await app.close();
+  });
+
+  it("marks local storage business errors for the app error handler", async () => {
+    const provider = createStorageProvider(loadConfig(localEnv()));
+    let error = null;
+    try { await provider.deleteObject("attempts/../../etc/passwd"); } catch (caught) { error = caught; }
+    expect(error).toMatchObject({ code: "STORAGE_KEY_INVALID", statusCode: 400, isBusinessError: true });
   });
 });

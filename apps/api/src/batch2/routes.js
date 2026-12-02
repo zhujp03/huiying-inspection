@@ -4,7 +4,7 @@ import { AssignmentExtendSchema, AssignmentUpsertSchema, BrandWriteSchema, Campa
 import { randomUUID } from "node:crypto";
 import { uuidv7 } from "../ids.js";
 import { evaluateCheckin } from "../location.js";
-import { advanceCampaignOverdue } from "../campaign-state.js";
+import { advanceCampaignOverdue, campaignStatusForAssignments } from "../campaign-state.js";
 
 const row = (store) => ({
   id: store.id,
@@ -142,7 +142,8 @@ const campaignRow = (campaign) => ({
 
 const centsFor = (value) => {
   const cents = Math.round(Number(value) * 100);
-  if (!Number.isSafeInteger(cents) || cents < 0 || Math.abs(Number(value) * 100 - cents) > 1e-8) throw Object.assign(new Error("预算金额必须精确到分"), { code: "BUDGET_INVALID", statusCode: 422 });
+  // budget_limit_cents 是 PostgreSQL int4：超上限必须在这里转成业务错误，不能落到 INSERT 变 500。
+  if (!Number.isSafeInteger(cents) || cents < 0 || cents > 2147483647 || Math.abs(Number(value) * 100 - cents) > 1e-8) throw Object.assign(new Error("预算金额必须精确到分"), { code: "BUDGET_INVALID", statusCode: 422, isBusinessError: true });
   return cents;
 };
 
@@ -195,6 +196,8 @@ export function registerBatch2Routes(app, { pool, config }) {
       const parentResult = await pool.query("SELECT * FROM regions WHERE id=$1", [body.parentId]);
       parent = parentResult.rows[0];
       if (!parent) throw app.jundeAuth.businessError("REGION_PARENT_NOT_FOUND", "上级区域不存在", 422);
+      // regions.level 的 DB 约束只允许 1-3，挂在区县(3)下会被算成第 4 层但仍写 level=3，必须显式拒绝。
+      if (Number(parent.level) >= 3) throw app.jundeAuth.businessError("REGION_HIERARCHY_INVALID", "区域最多三级，不能在区县级区域下再建下级", 422);
       if (!body.code.startsWith(parent.code.slice(0, parent.level === 1 ? 2 : 4))) throw app.jundeAuth.businessError("REGION_CODE_MISMATCH", "区域编码必须与上级区域对应", 422);
     }
     const level = levelFor(body.code, parent ? Number(parent.level) : null);
@@ -302,8 +305,8 @@ export function registerBatch2Routes(app, { pool, config }) {
     return { store: row(result.rows[0]) };
   });
 
-  const requireActiveBrand = async (brandId) => {
-    const brand = await pool.query("SELECT id, active FROM brands WHERE id=$1", [brandId]);
+  const requireActiveBrand = async (brandId, querier = pool) => {
+    const brand = await querier.query("SELECT id, active FROM brands WHERE id=$1", [brandId]);
     if (!brand.rows[0]) throw app.jundeAuth.businessError("BRAND_NOT_FOUND", "品牌不存在，请先在品牌列表中创建", 422);
     if (!brand.rows[0].active) throw app.jundeAuth.businessError("BRAND_INACTIVE", "品牌已停用，请先启用后再使用", 422);
   };
@@ -311,20 +314,23 @@ export function registerBatch2Routes(app, { pool, config }) {
   app.post("/api/admin/stores", async (request, reply) => {
     const session = await requireStoreAdmin(request, true);
     const body = StoreWriteSchema.parse(request.body);
-    // 范围受限管理员：新建门店按 body.regionId 的区域覆盖判定（store 范围管理员不能建新门店）
-    if (!hasFullScope(session.scopes)) await assertRegionCovered(pool, session.scopes, body.regionId, scopeForbidden);
-    await requireActiveBrand(body.brandId);
-    const id = uuidv7();
     try {
-      const result = await pool.query(`INSERT INTO stores (id,business_no,name,brand_id,region_id,address,latitude_gcj02,longitude_gcj02,provider_poi_id,coordinate_source,checkin_radius_meters,accuracy_allowance_max_meters,location_verified_at,location_verified_by,active)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,CASE WHEN $13 THEN now() ELSE NULL END,CASE WHEN $13 THEN $14::uuid ELSE NULL END,$15)
-        RETURNING *`, [id, body.businessNo, body.name, body.brandId, body.regionId, body.address, body.latitudeGcj02, body.longitudeGcj02, body.providerPoiId || null, body.coordinateSource, body.radiusMeters, body.accuracyAllowanceMaxMeters, body.locationVerified, session.user_id, body.active]);
-      const region = await pool.query("SELECT name,level FROM regions WHERE id = $1", [body.regionId]);
-      if (!region.rows[0]) throw app.jundeAuth.businessError("REGION_NOT_FOUND", "区域不存在", 422);
-      if (Number(region.rows[0].level) !== 3) throw app.jundeAuth.businessError("REGION_LEVEL_INVALID", "门店必须归属到区县级区域", 422);
-      const joined = await pool.query(`${selectStore} WHERE s.id = $1`, [id]);
-      await writeAudit(pool, session, "store_created", "store", id, { name: body.name, businessNo: body.businessNo });
-      return reply.code(201).send({ store: row(joined.rows[0]) });
+      return await app.jundeAuth.transaction(async (client) => {
+        // 区域先于 INSERT 校验：旧实现先写库后校验，非法区域会留下门店行（事务保证失败整体回滚）。
+        const region = await client.query("SELECT name,level FROM regions WHERE id = $1", [body.regionId]);
+        if (!region.rows[0]) throw app.jundeAuth.businessError("REGION_NOT_FOUND", "区域不存在", 422);
+        if (Number(region.rows[0].level) !== 3) throw app.jundeAuth.businessError("REGION_LEVEL_INVALID", "门店必须归属到区县级区域", 422);
+        // 范围受限管理员：新建门店按 body.regionId 的区域覆盖判定（store 范围管理员不能建新门店）
+        if (!hasFullScope(session.scopes)) await assertRegionCovered(client, session.scopes, body.regionId, scopeForbidden);
+        await requireActiveBrand(body.brandId, client);
+        const id = uuidv7();
+        await client.query(`INSERT INTO stores (id,business_no,name,brand_id,region_id,address,latitude_gcj02,longitude_gcj02,provider_poi_id,coordinate_source,checkin_radius_meters,accuracy_allowance_max_meters,location_verified_at,location_verified_by,active)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,CASE WHEN $13 THEN now() ELSE NULL END,CASE WHEN $13 THEN $14::uuid ELSE NULL END,$15)`,
+          [id, body.businessNo, body.name, body.brandId, body.regionId, body.address, body.latitudeGcj02, body.longitudeGcj02, body.providerPoiId || null, body.coordinateSource, body.radiusMeters, body.accuracyAllowanceMaxMeters, body.locationVerified, session.user_id, body.active]);
+        const joined = await client.query(`${selectStore} WHERE s.id = $1`, [id]);
+        await writeAudit(client, session, "store_created", "store", id, { name: body.name, businessNo: body.businessNo });
+        return reply.code(201).send({ store: row(joined.rows[0]) });
+      });
     } catch (error) {
       if (error.code === "23505") throw app.jundeAuth.businessError("STORE_CONFLICT", "门店编号已存在", 409);
       if (error.code === "23503") throw app.jundeAuth.businessError("REGION_NOT_FOUND", "区域不存在", 422);
@@ -334,20 +340,33 @@ export function registerBatch2Routes(app, { pool, config }) {
 
   app.patch("/api/admin/stores/:id", async (request) => {
     const session = await requireStoreAdmin(request, true);
+    const id = SecureUuidSchema.parse(request.params.id);
     const body = StoreWriteSchema.parse(request.body);
     if (body.revision === undefined) throw app.jundeAuth.businessError("REVISION_REQUIRED", "内容已更新，请刷新后重试", 422);
-    // 范围受限管理员：按目标门店现有 region_id 判定覆盖
-    if (!hasFullScope(session.scopes)) await assertStoreCovered(pool, session.scopes, request.params.id, scopeForbidden);
-    await requireActiveBrand(body.brandId);
-    const result = await pool.query(`UPDATE stores SET business_no=$2,name=$3,brand_id=$4,region_id=$5,address=$6,latitude_gcj02=$7,longitude_gcj02=$8,provider_poi_id=$9,coordinate_source=$10,checkin_radius_meters=$11,accuracy_allowance_max_meters=$12,location_verified_at=CASE WHEN $13 THEN now() ELSE NULL END,location_verified_by=CASE WHEN $13 THEN $14::uuid ELSE NULL END,active=$15,revision=revision+1,updated_at=now()
-      WHERE id=$1 AND revision=$16 RETURNING *`, [request.params.id, body.businessNo, body.name, body.brandId, body.regionId, body.address, body.latitudeGcj02, body.longitudeGcj02, body.providerPoiId || null, body.coordinateSource, body.radiusMeters, body.accuracyAllowanceMaxMeters, body.locationVerified, session.user_id, body.active, body.revision]);
-    if (!result.rows[0]) throw app.jundeAuth.businessError("REVISION_CONFLICT", "内容已更新，请刷新后重试", 409);
-    const region = await pool.query("SELECT name,level FROM regions WHERE id = $1", [body.regionId]);
-    if (!region.rows[0]) throw app.jundeAuth.businessError("REGION_NOT_FOUND", "区域不存在", 422);
-    if (Number(region.rows[0].level) !== 3) throw app.jundeAuth.businessError("REGION_LEVEL_INVALID", "门店必须归属到区县级区域", 422);
-    const joined = await pool.query(`${selectStore} WHERE s.id = $1`, [request.params.id]);
-    await writeAudit(pool, session, "store_updated", "store", request.params.id, { name: body.name, businessNo: body.businessNo, active: body.active });
-    return { store: row(joined.rows[0]) };
+    try {
+      return await app.jundeAuth.transaction(async (client) => {
+        // 范围受限管理员：按目标门店现有 region_id 判定覆盖（与 GET 一致，范围外统一 403 不泄漏存在性）
+        if (!hasFullScope(session.scopes)) await assertStoreCovered(client, session.scopes, id, scopeForbidden);
+        const current = await client.query("SELECT region_id,revision FROM stores WHERE id=$1 FOR UPDATE", [id]);
+        if (!current.rows[0] || Number(current.rows[0].revision) !== body.revision) throw app.jundeAuth.businessError("REVISION_CONFLICT", "内容已更新，请刷新后重试", 409);
+        // 改挂区域必须落在管理员自己的范围子树内；store 范围管理员没有区域覆盖，改 regionId 一律 403。
+        if (body.regionId !== current.rows[0].region_id && !hasFullScope(session.scopes)) await assertRegionCovered(client, session.scopes, body.regionId, scopeForbidden);
+        const region = await client.query("SELECT name,level FROM regions WHERE id = $1", [body.regionId]);
+        if (!region.rows[0]) throw app.jundeAuth.businessError("REGION_NOT_FOUND", "区域不存在", 422);
+        if (Number(region.rows[0].level) !== 3) throw app.jundeAuth.businessError("REGION_LEVEL_INVALID", "门店必须归属到区县级区域", 422);
+        await requireActiveBrand(body.brandId, client);
+        const result = await client.query(`UPDATE stores SET business_no=$2,name=$3,brand_id=$4,region_id=$5,address=$6,latitude_gcj02=$7,longitude_gcj02=$8,provider_poi_id=$9,coordinate_source=$10,checkin_radius_meters=$11,accuracy_allowance_max_meters=$12,location_verified_at=CASE WHEN $13 THEN now() ELSE NULL END,location_verified_by=CASE WHEN $13 THEN $14::uuid ELSE NULL END,active=$15,revision=revision+1,updated_at=now()
+          WHERE id=$1 AND revision=$16 RETURNING *`, [id, body.businessNo, body.name, body.brandId, body.regionId, body.address, body.latitudeGcj02, body.longitudeGcj02, body.providerPoiId || null, body.coordinateSource, body.radiusMeters, body.accuracyAllowanceMaxMeters, body.locationVerified, session.user_id, body.active, body.revision]);
+        if (!result.rows[0]) throw app.jundeAuth.businessError("REVISION_CONFLICT", "内容已更新，请刷新后重试", 409);
+        const joined = await client.query(`${selectStore} WHERE s.id = $1`, [id]);
+        await writeAudit(client, session, "store_updated", "store", id, { name: body.name, businessNo: body.businessNo, active: body.active });
+        return { store: row(joined.rows[0]) };
+      });
+    } catch (error) {
+      if (error.code === "23505") throw app.jundeAuth.businessError("STORE_CONFLICT", "门店编号已存在", 409);
+      if (error.code === "23503") throw app.jundeAuth.businessError("REGION_NOT_FOUND", "区域不存在", 422);
+      throw error;
+    }
   });
 
   app.delete("/api/admin/stores/:id", async (request) => {
@@ -473,9 +492,11 @@ export function registerBatch2Routes(app, { pool, config }) {
           VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
           ON CONFLICT (question_id) DO UPDATE SET evidence_required=EXCLUDED.evidence_required,image_required=EXCLUDED.image_required,audio_required=EXCLUDED.audio_required,image_min_count=EXCLUDED.image_min_count,audio_min_count=EXCLUDED.audio_min_count,image_max_count=EXCLUDED.image_max_count,audio_max_duration_seconds=EXCLUDED.audio_max_duration_seconds`, [questionId, body.evidence.evidenceRequired, body.evidence.imageRequired, body.evidence.audioRequired, body.evidence.imageRequired ? 1 : 0, body.evidence.audioRequired ? 1 : 0, body.evidence.imageMaxCount, body.evidence.audioMaxDurationSeconds]);
       }
-      await writeAudit(client, session, "question_updated", "question", questionId, { versionId, number: question.rows[0].question_number, enabled: body.enabled ?? question.rows[0].enabled, evidenceUpdated: Boolean(body.evidence) });
-      const evidence = body.evidence || (await client.query("SELECT * FROM question_evidence_requirements WHERE question_id=$1", [questionId])).rows[0] || { evidence_required: false, image_required: false, audio_required: false, image_max_count: 3, audio_max_duration_seconds: 10 };
-      return { question: questionRow({ ...question.rows[0], evidence_required: evidence.evidence_required, image_required: evidence.image_required, audio_required: evidence.audio_required, image_max_count: Number(evidence.image_max_count), audio_max_duration_seconds: Number(evidence.audio_max_duration_seconds) }) };
+      // 改题/重排/证据写入后必须从库里回查完整行：更新句柄里的 question_number 是重排前的旧值，
+      // body.evidence 是 camelCase，直接拼响应会得到错误题号与全 false/null 的证据配置。
+      const saved = (await client.query(questionsForVersion, [versionId])).rows.find((item) => item.id === questionId);
+      await writeAudit(client, session, "question_updated", "question", questionId, { versionId, number: saved.question_number, enabled: saved.enabled, evidenceUpdated: Boolean(body.evidence) });
+      return { question: questionRow(saved) };
     });
   });
 
@@ -671,7 +692,7 @@ export function registerBatch2Routes(app, { pool, config }) {
       for (const sourceQuestion of questions.rows) {
         const questionId = uuidv7();
         await client.query("INSERT INTO questions (id,version_id,question_key,question_number,category,text,max_score,risk_level,enabled,is_score_wipe,sort_order) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)", [questionId, id, sourceQuestion.question_key, sourceQuestion.question_number, sourceQuestion.category, sourceQuestion.text, sourceQuestion.max_score, sourceQuestion.risk_level, sourceQuestion.enabled, sourceQuestion.is_score_wipe, sourceQuestion.sort_order]);
-        await client.query("INSERT INTO question_evidence_requirements (question_id,evidence_required,image_required,audio_required,image_min_count,audio_min_count) VALUES ($1,$2,$3,$4,$5,$6)", [questionId, sourceQuestion.evidence_required, sourceQuestion.image_required, sourceQuestion.audio_required, sourceQuestion.image_required ? 1 : 0, sourceQuestion.audio_required ? 1 : 0]);
+        await client.query("INSERT INTO question_evidence_requirements (question_id,evidence_required,image_required,audio_required,image_min_count,audio_min_count,image_max_count,audio_max_duration_seconds) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)", [questionId, sourceQuestion.evidence_required, sourceQuestion.image_required, sourceQuestion.audio_required, sourceQuestion.image_required ? 1 : 0, sourceQuestion.audio_required ? 1 : 0, sourceQuestion.image_max_count, sourceQuestion.audio_max_duration_seconds]);
       }
       await writeAudit(client, session, "questionnaire_version_copied", "questionnaire_version", id, { sourceVersionId: sourceId, name: source.rows[0].name, versionLabel: `V${nextVersion.rows[0].version_number}` });
       return { id, status: "draft", versionLabel: `V${nextVersion.rows[0].version_number}` };
@@ -764,11 +785,15 @@ export function registerBatch2Routes(app, { pool, config }) {
       if (!campaign) throw app.jundeAuth.businessError("CAMPAIGN_NOT_FOUND", "探店任务不存在", 404);
       if (!hasFullScope(session.scopes)) await assertStoreCovered(client, session.scopes, campaign.store_id, scopeForbidden);
       if (campaign.status !== "draft" || Number(campaign.revision) !== body.revision) throw app.jundeAuth.businessError("REVISION_CONFLICT", "内容已更新，请刷新后重试", 409);
+      // 改挂门店同样做范围断言：store 范围内改到范围外门店 403，不得借「改任务」越权。
+      if (body.storeId !== campaign.store_id && !hasFullScope(session.scopes)) await assertStoreCovered(client, session.scopes, body.storeId, scopeForbidden);
       const store = await client.query("SELECT name,active FROM stores WHERE id=$1", [body.storeId]);
       if (!store.rows[0] || !store.rows[0].active) throw app.jundeAuth.businessError("STORE_NOT_AVAILABLE", "门店当前不可用于创建任务", 422);
       const result = await client.query("UPDATE audit_campaigns SET name=$2,store_id=$3,starts_at=$4,due_at=$5,questionnaire_deadline_at=$6,common_instruction=$7,revision=revision+1,updated_at=now() WHERE id=$1 RETURNING *", [id, body.name, body.storeId, body.startsAt, body.dueAt, body.questionnaireDeadlineAt, body.commonInstruction]);
+      // 锁行读出的 campaign 不带聚合计数（campaignSelect 才有）；写后重查真实指派/逾期数，避免响应恒为 0。
+      const counts = await client.query("SELECT count(*)::int assignment_count,(count(*) FILTER (WHERE status='overdue'))::int overdue_count FROM audit_assignments WHERE campaign_id=$1", [id]);
       await writeAudit(client, session, "campaign_updated", "campaign", id, { name: body.name, storeName: store.rows[0].name });
-      return { campaign: campaignRow({ ...result.rows[0], store_name: store.rows[0].name, assignment_count: campaign.assignment_count, overdue_count: campaign.overdue_count }) };
+      return { campaign: campaignRow({ ...result.rows[0], store_name: store.rows[0].name, assignment_count: counts.rows[0].assignment_count, overdue_count: counts.rows[0].overdue_count }) };
     });
   });
 
@@ -808,11 +833,15 @@ export function registerBatch2Routes(app, { pool, config }) {
     if (!hasFullScope(session.scopes)) await assertStoreCovered(pool, session.scopes, reference.rows[0].store_id, scopeForbidden);
     return reference.rows[0];
   };
-  const campaignStatusForAssignments = (assignments) => assignments.every((assignment) => ["submitted", "cancelled"].includes(assignment.status)) ? "completed"
-    : assignments.every((assignment) => assignment.status === "assigned") ? "published" : "in_progress";
-  const persistCampaignAggregate = async (client, campaign, assignments) => {
+  // 逐条指派取消/延期后的父任务聚合：口径与 campaign-state.js 共用；取消落库同样要补齐
+  // audit_campaigns 的 CHECK 要求的 cancelled_at/by/reason（取消调用点传入本次操作者与原因）。
+  const persistCampaignAggregate = async (client, campaign, assignments, cancellation = {}) => {
     const status = campaignStatusForAssignments(assignments);
-    const result = await client.query("UPDATE audit_campaigns SET status=$2,completed_at=CASE WHEN $2='completed' THEN now() ELSE completed_at END,revision=revision+1,updated_at=now() WHERE id=$1 RETURNING *", [campaign.id, status]);
+    const result = await client.query(`UPDATE audit_campaigns SET status=$2,completed_at=CASE WHEN $2='completed' THEN now() ELSE completed_at END,
+      cancelled_at=CASE WHEN $2='cancelled' THEN now() ELSE cancelled_at END,
+      cancelled_by=CASE WHEN $2='cancelled' THEN $3 ELSE cancelled_by END,
+      cancel_reason=CASE WHEN $2='cancelled' THEN $4 ELSE cancel_reason END,
+      revision=revision+1,updated_at=now() WHERE id=$1 RETURNING *`, [campaign.id, status, cancellation.cancelledBy ?? null, cancellation.reason ?? null]);
     return result.rows[0];
   };
   const revisionMatches = (record, revision) => Number(record.revision) === revision || (record.overdueAdvanced && Number(record.revision) - 1 === revision);
@@ -869,12 +898,17 @@ export function registerBatch2Routes(app, { pool, config }) {
     const body = DishRequirementsReplaceSchema.parse(request.body);
     const campaignRef = await assignmentReference(session, assignmentId);
     return app.jundeAuth.transaction(async (client) => {
-      const campaign = await campaignById(client, campaignRef.campaign_id, true);
-      const assignment = await client.query("SELECT * FROM audit_assignments WHERE id=$1 FOR UPDATE", [assignmentId]);
-      if (!assignment.rows[0] || !["draft", "assigned"].includes(assignment.rows[0].status) || Number(assignment.rows[0].revision) !== body.revision) throw app.jundeAuth.businessError("REVISION_CONFLICT", "内容已更新，请刷新后重试", 409);
+      // 先推进逾期：已过 due 的指派在本次事务内变为 overdue，下面的状态白名单会拒绝继续改菜。
+      const state = await advanceCampaignOverdue(client, campaignRef.campaign_id);
+      const assignment = state.assignments.find((item) => item.id === assignmentId);
+      if (!assignment || !["draft", "assigned"].includes(assignment.status) || Number(assignment.revision) !== body.revision) throw app.jundeAuth.businessError("REVISION_CONFLICT", "内容已更新，请刷新后重试", 409);
+      // 已发布指派只在执行窗口内可调整必点菜：未到开始时间（或已逾期，由上一步覆盖）一律拒绝；draft 属发布前配置，不受时间窗限制。
+      if (assignment.status === "assigned" && new Date(assignment.starts_at) > new Date()) throw app.jundeAuth.businessError("ASSIGNMENT_NOT_EDITABLE", "任务尚未开始，暂不能修改必点菜", 409);
       await client.query("DELETE FROM assignment_dish_requirements WHERE assignment_id=$1", [assignmentId]);
       for (const [index, item] of body.items.entries()) await client.query("INSERT INTO assignment_dish_requirements (id,assignment_id,planned_name,quantity,required,allow_substitution,sort_order) VALUES ($1,$2,$3,$4,$5,$6,$7)", [uuidv7(), assignmentId, item.plannedName, item.quantity, item.required, item.allowSubstitution, index + 1]);
       const result = await client.query("UPDATE audit_assignments SET revision=revision+1,updated_at=now() WHERE id=$1 RETURNING *", [assignmentId]);
+      // 指派内容变更同样计入父任务 revision，管理端并发编辑/发布依赖它做冲突检测。
+      await client.query("UPDATE audit_campaigns SET revision=revision+1,updated_at=now() WHERE id=$1", [campaignRef.campaign_id]);
       await writeAudit(client, session, "assignment_updated", "assignment", assignmentId, { campaignId: campaignRef.campaign_id, dishesCount: body.items.length, dishNames: body.items.map((item) => item.plannedName) });
       return assignmentResult(result.rows[0]);
     });
@@ -950,11 +984,21 @@ export function registerBatch2Routes(app, { pool, config }) {
     const campaignId = SecureUuidSchema.parse(request.params.id);
     const body = RevisionReasonSchema.parse(request.body);
     return app.jundeAuth.transaction(async (client) => {
+      // 先锁父任务记录推进前 revision：同事务 advanceCampaignOverdue 会因逾期/状态变化把 revision +1，
+      // 客户端提交的是推进前看到的版本号，两者都必须接受。
+      const lockedRevision = await client.query("SELECT revision FROM audit_campaigns WHERE id=$1 FOR UPDATE", [campaignId]);
       const state = await advanceCampaignOverdue(client, campaignId);
       if (!state.campaign) throw app.jundeAuth.businessError("CAMPAIGN_NOT_FOUND", "探店任务不存在", 404);
       if (!hasFullScope(session.scopes)) await assertStoreCovered(client, session.scopes, state.campaign.store_id, scopeForbidden);
-      if (["completed", "cancelled"].includes(state.campaign.status) || Number(state.campaign.revision) !== body.revision) throw app.jundeAuth.businessError("REVISION_CONFLICT", "内容已更新，请刷新后重试", 409);
-      await client.query("UPDATE audit_assignments SET status='cancelled',cancelled_at=now(),cancelled_by=$2,cancel_reason=$3,revision=revision+1,updated_at=now() WHERE campaign_id=$1 AND status IN ('assigned','in_progress','overdue')", [campaignId, session.user_id, body.reason]);
+      const revisionAccepted = Number(state.campaign.revision) === body.revision || Number(lockedRevision.rows[0]?.revision) === body.revision;
+      if (["completed", "cancelled"].includes(state.campaign.status) || !revisionAccepted) throw app.jundeAuth.businessError("REVISION_CONFLICT", "内容已更新，请刷新后重试", 409);
+      // 提交租约守卫：父任务下任一指派存在未过期的 questionnaire_submit 租约时拒绝整体取消，避免取消与提交最终化竞态。
+      const activeSubmit = await client.query(`SELECT 1 FROM idempotency_keys key JOIN survey_attempts sa ON sa.id=key.attempt_id
+        JOIN audit_assignments a ON a.id=sa.assignment_id
+        WHERE a.campaign_id=$1 AND key.scope='questionnaire_submit' AND key.status='processing' AND key.lease_expires_at>now() LIMIT 1`, [campaignId]);
+      if (activeSubmit.rows[0]) throw app.jundeAuth.businessError("SUBMIT_IN_PROGRESS", "该任务正在提交中，请稍后重试", 409, { retryable: true });
+      // 草稿指派一并取消，避免整体取消后残留可继续编辑的 draft 行。
+      await client.query("UPDATE audit_assignments SET status='cancelled',cancelled_at=now(),cancelled_by=$2,cancel_reason=$3,revision=revision+1,updated_at=now() WHERE campaign_id=$1 AND status IN ('draft','assigned','in_progress','overdue')", [campaignId, session.user_id, body.reason]);
       const cancelled = await client.query("UPDATE audit_campaigns SET status='cancelled',cancelled_at=now(),cancelled_by=$2,cancel_reason=$3,revision=revision+1,updated_at=now() WHERE id=$1 RETURNING *", [campaignId, session.user_id, body.reason]);
       await writeAudit(client, session, "campaign_cancelled", "campaign", campaignId, { name: state.campaign.name, reason: body.reason });
       return { campaign: assignmentResult(cancelled.rows[0]) };
@@ -975,7 +1019,7 @@ export function registerBatch2Routes(app, { pool, config }) {
         WHERE sa.assignment_id=$1 AND key.scope='questionnaire_submit' AND key.status='processing' AND key.lease_expires_at>now() LIMIT 1`, [assignmentId]);
       if (activeSubmit.rows[0]) throw app.jundeAuth.businessError("SUBMIT_IN_PROGRESS", "该任务正在提交中，请稍后重试", 409, { retryable: true });
       const cancelled = await client.query("UPDATE audit_assignments SET status='cancelled',cancelled_at=now(),cancelled_by=$2,cancel_reason=$3,revision=revision+1,updated_at=now() WHERE id=$1 RETURNING *", [assignmentId, session.user_id, body.reason]);
-      const aggregate = await persistCampaignAggregate(client, state.campaign, state.assignments.map((item) => item.id === assignmentId ? cancelled.rows[0] : item));
+      const aggregate = await persistCampaignAggregate(client, state.campaign, state.assignments.map((item) => item.id === assignmentId ? cancelled.rows[0] : item), { cancelledBy: session.user_id, reason: body.reason });
       await writeAudit(client, session, "assignment_cancelled", "assignment", assignmentId, { campaignId: reference.campaign_id, campaignName: state.campaign.name, reason: body.reason });
       return { assignment: assignmentResult(cancelled.rows[0]), campaign: assignmentResult(aggregate) };
     });
@@ -1002,8 +1046,12 @@ export function registerBatch2Routes(app, { pool, config }) {
       if (body.questionnaireDeadlineAt !== undefined) {
         const deadline = new Date(body.questionnaireDeadlineAt);
         if (deadline <= now) throw app.jundeAuth.businessError("ASSIGNMENT_EXTENSION_INVALID", "问卷最终截止时间必须晚于当前时间", 422);
-        if (body.dueAt !== undefined && deadline < new Date(body.dueAt)) throw app.jundeAuth.businessError("ASSIGNMENT_EXTENSION_INVALID", "问卷最终截止时间不能早于执行截止时间", 422);
       }
+      // 生效窗口交叉校验：任一侧单独延期时也必须与另一侧既有值比较，避免留下 due > deadline 的不可执行窗口。
+      const effectiveDueAt = body.dueAt !== undefined ? new Date(body.dueAt) : new Date(assignment.due_at);
+      const effectiveDeadline = body.questionnaireDeadlineAt !== undefined ? new Date(body.questionnaireDeadlineAt)
+        : assignment.questionnaire_deadline_at ? new Date(assignment.questionnaire_deadline_at) : effectiveDueAt;
+      if (effectiveDeadline < effectiveDueAt) throw app.jundeAuth.businessError("ASSIGNMENT_EXTENSION_INVALID", "问卷最终截止时间不能早于执行截止时间", 422);
       if (!started) {
         // 未开始任务的恢复以执行窗口为必要条件（assigned 的逾期按 due_at 判定）
         if (body.dueAt === undefined) throw app.jundeAuth.businessError("ASSIGNMENT_EXTENSION_INVALID", "未开始任务须延长执行截止时间", 422);
@@ -1047,7 +1095,7 @@ export function registerBatch2Routes(app, { pool, config }) {
   app.get("/api/assignments/:id", async (request) => {
     const session = await requireInspector(request);
     const assignmentId = SecureUuidSchema.parse(request.params.id);
-    const reference = await pool.query("SELECT campaign_id FROM audit_assignments WHERE id=$1 AND inspector_id=$2", [assignmentId, session.user_id]);
+    const reference = await pool.query("SELECT campaign_id FROM audit_assignments WHERE id=$1 AND inspector_id=$2 AND status <> 'draft'", [assignmentId, session.user_id]);
     if (!reference.rows[0]) throw app.jundeAuth.businessError("ASSIGNMENT_NOT_FOUND", "任务不存在", 404);
     await app.jundeAuth.transaction((client) => advanceCampaignOverdue(client, reference.rows[0].campaign_id));
     const assignment = await pool.query(`${assignmentWithStore} WHERE a.id=$1 AND a.inspector_id=$2`, [assignmentId, session.user_id]);
@@ -1070,13 +1118,14 @@ export function registerBatch2Routes(app, { pool, config }) {
       const store = await client.query(`SELECT s.latitude_gcj02,s.longitude_gcj02,s.checkin_radius_meters,s.accuracy_allowance_max_meters
         FROM audit_campaigns c JOIN stores s ON s.id=c.store_id WHERE c.id=$1`, [assignment.campaign_id]);
       const evaluation = evaluateCheckin(sample, { latitudeGcj02: store.rows[0].latitude_gcj02, longitudeGcj02: store.rows[0].longitude_gcj02, radiusMeters: store.rows[0].checkin_radius_meters, accuracyAllowanceMaxMeters: store.rows[0].accuracy_allowance_max_meters });
-      const validUntil = evaluation.result === "accepted" ? new Date(Date.now() + 5 * 60_000) : null;
-      await client.query(`INSERT INTO audit_checkins (id,assignment_id,inspector_id,latitude_gcj02,longitude_gcj02,accuracy_meters,captured_at,store_latitude_snapshot,store_longitude_snapshot,base_radius_snapshot,accuracy_allowance_meters,allowance_max_snapshot,effective_radius_meters,computed_distance_meters,result,failure_code,valid_until)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`, [uuidv7(), assignmentId, session.user_id, sample.latitude, sample.longitude, sample.accuracy, sample.capturedAt, store.rows[0].latitude_gcj02, store.rows[0].longitude_gcj02, store.rows[0].checkin_radius_meters, evaluation.allowanceMeters, store.rows[0].accuracy_allowance_max_meters, evaluation.effectiveRadiusMeters, evaluation.distanceMeters, evaluation.result, evaluation.failureCode, validUntil]);
+      // 有效期用 PG 事务时钟计算（received_at 默认值也是事务 now()），避免 Node Date.now() 晚几毫秒
+      // 导致 valid_until 越过 CHECK (valid_until > received_at)。
+      const checkin = await client.query(`INSERT INTO audit_checkins (id,assignment_id,inspector_id,latitude_gcj02,longitude_gcj02,accuracy_meters,captured_at,store_latitude_snapshot,store_longitude_snapshot,base_radius_snapshot,accuracy_allowance_meters,allowance_max_snapshot,effective_radius_meters,computed_distance_meters,result,failure_code,valid_until)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,CASE WHEN $15='accepted' THEN now() + INTERVAL '5 minutes' ELSE NULL END) RETURNING valid_until`, [uuidv7(), assignmentId, session.user_id, sample.latitude, sample.longitude, sample.accuracy, sample.capturedAt, store.rows[0].latitude_gcj02, store.rows[0].longitude_gcj02, store.rows[0].checkin_radius_meters, evaluation.allowanceMeters, store.rows[0].accuracy_allowance_max_meters, evaluation.effectiveRadiusMeters, evaluation.distanceMeters, evaluation.result, evaluation.failureCode]);
       // 审计：打卡结果（成功与未通过都记录，便于排查定位争议）
       await client.query("INSERT INTO audit_logs (id,actor_id,actor_name,actor_username,action,subject_type,subject_id,data_json) VALUES ($1,$2,$3,$4,$5,'assignment',$6,$7)",
         [uuidv7(), session.user_id, session.display_name, session.username_display, evaluation.result === "accepted" ? "checkin_accepted" : "checkin_rejected", assignmentId, JSON.stringify({ distanceMeters: evaluation.distanceMeters, failureCode: evaluation.failureCode || null })]);
-      return { result: evaluation.result, validUntil: validUntil?.toISOString() || null };
+      return { result: evaluation.result, validUntil: checkin.rows[0].valid_until?.toISOString() || null };
     });
     if (result.error === "TASK_OVERDUE") throw app.jundeAuth.businessError("TASK_OVERDUE", "任务已逾期，请等待管理员延期后刷新任务", 409, { requiresNewToken: true });
     if (result.error) throw app.jundeAuth.businessError(result.error, "当前任务暂不能打卡", 409);
@@ -1110,8 +1159,9 @@ export function registerBatch2Routes(app, { pool, config }) {
       if (!assignment || assignment.status !== "assigned" || Number(assignment.revision) !== body.assignmentRevision || new Date(assignment.starts_at) > new Date()) throw app.jundeAuth.businessError("CHECKIN_EXEMPTION_NOT_ALLOWED", "当前任务不能创建打卡豁免", 409);
       await expireExemptions(client, assignmentId);
       try {
-        const validUntil = new Date(Date.now() + body.validForMinutes * 60_000);
-        const created = await client.query("INSERT INTO checkin_exemptions (id,assignment_id,status,reason,granted_by,valid_until) VALUES ($1,$2,'active',$3,$4,$5) RETURNING *", [uuidv7(), assignmentId, body.reason, session.user_id, validUntil]);
+        // valid_until 与 granted_at 都用 PG 事务时钟：30 分钟上限的 CHECK 是 <= granted_at + 30min，
+        // Node 侧时间晚于事务起点几毫秒就会越界；make_interval 保持其余时长行为不变。
+        const created = await client.query("INSERT INTO checkin_exemptions (id,assignment_id,status,reason,granted_by,valid_until) VALUES ($1,$2,'active',$3,$4,now() + make_interval(mins => $5)) RETURNING *", [uuidv7(), assignmentId, body.reason, session.user_id, body.validForMinutes]);
         await writeAudit(client, session, "exemption_created", "assignment", assignmentId, { exemptionId: created.rows[0].id, reason: body.reason, validForMinutes: body.validForMinutes });
         return exemptionRow(created.rows[0]);
       } catch (error) {

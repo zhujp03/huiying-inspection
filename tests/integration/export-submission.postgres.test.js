@@ -153,6 +153,11 @@ const fakeCos = () => {
 };
 
 const range = (from, to) => Array.from({ length: to - from + 1 }, (_, index) => from + index);
+// 宿主机时钟（打卡 captured_at 来源）与数据库容器时钟存在毫秒级偏差：导出按
+// captured_at<=submitted_at 选打卡时会偶发排除首次打卡。断言前显式回拨到提交之前。
+const moveAcceptedCheckinsBeforeSubmission = (submittedAt, assignmentId, inspectorId) => pool.query(
+  "UPDATE audit_checkins SET captured_at = $1::timestamptz - INTERVAL '1 minute' WHERE assignment_id = $2 AND inspector_id = $3 AND result = 'accepted'",
+  [submittedAt, assignmentId, inspectorId]);
 const sheetText = (sheet, columns = 11) => {
   const values = [];
   for (let row = 1; row <= sheet.rowCount; row += 1) for (let column = 1; column <= columns; column += 1) {
@@ -191,7 +196,7 @@ describe.sequential("PostgreSQL single-submission export", () => {
     const wipe = rows.find((row) => row.scoreWipe);
     const envNormal = rows.find((row) => row.category === "environment" && !row.scoreWipe);
     const service = rows.find((row) => row.category === "service");
-    const { submissionId } = await submitQuestionnaire(app, {
+    const { submissionId, assignmentId } = await submitQuestionnaire(app, {
       headers, inspectorHeaders, inspectorId, versionId, storeId: storeA.storeId, name: "导出现场任务",
       answerSpec: [
         { questionId: wipe.id, answer: "unscored", awardedScore: 0, remark: "发现过期食材" },
@@ -199,6 +204,8 @@ describe.sequential("PostgreSQL single-submission export", () => {
         { questionId: service.id, answer: "scored", awardedScore: 5 },
       ],
     });
+    const firstSubmittedAt = (await pool.query("SELECT submitted_at FROM submission_versions WHERE id=$1", [submissionId])).rows[0].submitted_at;
+    await moveAcceptedCheckinsBeforeSubmission(firstSubmittedAt, assignmentId, inspectorId);
     const requested = await app.inject({ method: "POST", url: "/api/admin/exports", headers: { ...headers, "idempotency-key": uuidv7() }, payload: { submissionId } });
     expect(requested.statusCode, requested.body).toBe(202);
     expect(requested.json()).toMatchObject({ status: "queued", fileName: "单份问卷导出（生成中）", downloadUrl: null });
@@ -567,6 +574,7 @@ describe.sequential("PostgreSQL single-submission export", () => {
       answerSpec: [{ questionId: (await listQuestions(app, headers, versionId))[0].id, answer: "scored", awardedScore: 5 }],
     });
     const submittedAt = (await pool.query("SELECT submitted_at FROM submission_versions WHERE id=$1", [submissionId])).rows[0].submitted_at;
+    await moveAcceptedCheckinsBeforeSubmission(submittedAt, assignmentId, inspectorId);
     const firstCheckin = (await pool.query("SELECT max(captured_at) AS t FROM audit_checkins WHERE assignment_id=$1 AND inspector_id=$2 AND result='accepted'", [assignmentId, inspectorId])).rows[0].t;
     expect(firstCheckin).toBeTruthy();
     // 任务被复用/恢复后出现更晚的合格打卡：不得影响这份提交的暗访日期/时段

@@ -40,7 +40,8 @@ export function tc3Sign({ method, host, service, action, version, region = "", s
   return { url: `https://${host}`, body, headers };
 }
 
-const providerError = (code, message, statusCode = 503, retryable = true, failureKind = null) => Object.assign(new Error(message), { code, statusCode, retryable, ...(failureKind ? { failureKind } : {}) });
+// isBusinessError 标记供上层错误处理器识别「可透传文案的业务错误」，与框架/数据库错误区分。
+const providerError = (code, message, statusCode = 503, retryable = true, failureKind = null) => Object.assign(new Error(message), { code, statusCode, retryable, isBusinessError: true, ...(failureKind ? { failureKind } : {}) });
 const maskPhone = (phone) => (phone?.length >= 7 ? `${phone.slice(0, 3)}****${phone.slice(-2)}` : "****");
 const maskTicket = (ticket) => (ticket ? `${ticket.slice(0, 8)}…` : null);
 
@@ -122,6 +123,8 @@ export function createTencentCaptchaProvider(config, logger = console) {
       });
       const json = await jsonRequest(target.url, target.headers, target.body, timeoutMs);
       const response = json?.Response || {};
+      // HTTP 200 + Response.Error 是供应商侧故障（鉴权/配额/参数），绝不能当成用户的验证码错误。
+      if (response.Error) throw providerError("CAPTCHA_UNAVAILABLE", response.Error.Message || response.Error.Code || "人机验证服务暂不可用", 503, true);
       const { outcome, failureKind } = classifyCaptchaCode(response.CaptchaCode);
       logger.debug?.({ captchaCode: response.CaptchaCode, requestId: response.RequestId || null, ticketPrefix: maskTicket(ticket), purpose }, "captcha provider result");
       if (outcome === "passed") {
@@ -136,6 +139,10 @@ export function createTencentCaptchaProvider(config, logger = console) {
 }
 
 // --- Tencent Cloud SMS ------------------------------------------------------
+// purpose 使用下划线（registration/password_reset），模板配置键使用驼峰：显式映射，
+// 否则 password_reset 恒查不到模板而 100% 失败。
+const SMS_TEMPLATE_KEYS = Object.freeze({ registration: "registration", password_reset: "passwordReset" });
+
 export function createTencentSmsProvider(config, logger = console) {
   const secretId = config.SMS_SECRET_ID;
   const secretKey = config.SMS_SECRET_KEY;
@@ -147,8 +154,9 @@ export function createTencentSmsProvider(config, logger = console) {
   return Object.freeze({
     provider: "tencent_sms",
     async sendSms({ phone, code, purpose }) {
-      const templateId = templateIds[purpose];
-      if (!secretId || !sdkAppId || !signName || !templateId) throw providerError("SMS_NOT_CONFIGURED", "短信服务尚未配置", 503, true);
+      const templateKey = SMS_TEMPLATE_KEYS[purpose];
+      const templateId = templateKey ? templateIds[templateKey] : null;
+      if (!secretId || !secretKey || !sdkAppId || !signName || !templateId) throw providerError("SMS_NOT_CONFIGURED", "短信服务尚未配置", 503, true);
       const target = tc3Sign({
         method: "POST", host, service: "sms", action: "SendSms", version: "2021-01-11",
         region: "", secretId, secretKey, now: new Date(),
@@ -158,6 +166,8 @@ export function createTencentSmsProvider(config, logger = console) {
         },
       });
       const json = await jsonRequest(target.url, target.headers, target.body, timeoutMs);
+      // 优先识别供应商级错误（HTTP 200 + Response.Error），避免误判成用户侧发送拒绝。
+      if (json?.Response?.Error) throw providerError("SMS_UNAVAILABLE", json.Response.Error.Message || json.Response.Error.Code || "短信服务暂不可用", 503, true);
       const status = json?.Response?.SendStatusSet?.[0] || {};
       logger.debug?.({ smsCode: status.Code, maskedPhone: maskPhone(phone), purpose, messageId: status.MessageId || null }, "sms provider result");
       if (status.Code === "Ok") return { messageId: status.MessageId || null };

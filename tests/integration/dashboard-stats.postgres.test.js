@@ -138,7 +138,7 @@ describe.sequential("dashboard stats", () => {
     expect(body.categories.map((category) => category.code)).toEqual(["environment", "service", "product"]);
     expect(body.storeCategories.map((row) => row.storeName)).toEqual(["门店甲", "门店乙"]);
     expect(body.storeCategories[1].rates).toEqual([{ category: "environment", rate: 100 }, { category: "service", rate: 0 }, { category: "product", rate: null }]);
-    // 考核点按平均得分率升序（薄弱优先），差值 = 最后一月 - 前一月
+    // 考核点按平均得分率升序（薄弱优先），差值 = 最后一月 - 前一月；展示 key 沿用 k{题号} 基线格式
     expect(body.questions.map((row) => [row.key, row.overallRate, row.delta])).toEqual([["k2", 50, -100], ["k1", 100, 0]]);
 
     // 鉴权模型与 submissions 一致：权限与数据范围解耦——范围受限管理员通过权限门

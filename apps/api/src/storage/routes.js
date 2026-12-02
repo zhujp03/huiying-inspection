@@ -10,7 +10,7 @@
 // 字节数在流式读取阶段强制；路由级 bodyLimit 兜底非 multipart 请求体。其余路由保持应用默认 1MiB。
 import { createHash, randomBytes } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { link, mkdir, open, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { link, mkdir, open, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import multipart from "@fastify/multipart";
 import { assertSafeKey, MAX_LOCAL_EVIDENCE_BYTES, verifyObjectGrant } from "./local.js";
@@ -20,7 +20,17 @@ const EVIDENCE_PREFIX = "attempts/";
 // 非 multipart 请求体兜底上限（multipart 开销余量 128KiB）；multipart 真实上限见插件 limits。
 const UPLOAD_BODY_LIMIT = MAX_LOCAL_EVIDENCE_BYTES + 128 * 1024;
 
-const writeObjectMeta = (metaPath, data) => writeFile(metaPath, JSON.stringify(data));
+// 元数据旁车原子写：先写同目录临时文件再 rename，读者永远看不到半截 JSON。
+const writeObjectMeta = async (metaPath, data) => {
+  const tmpPath = `${metaPath}.${randomBytes(8).toString("hex")}.tmp`;
+  try {
+    await writeFile(tmpPath, JSON.stringify(data));
+    await rename(tmpPath, metaPath);
+  } catch (error) {
+    await rm(tmpPath, { force: true });
+    throw error;
+  }
+};
 
 export function registerLocalStorageRoutes(app, { config, storage }) {
   const root = storage.localStorageRoot;
@@ -34,13 +44,13 @@ export function registerLocalStorageRoutes(app, { config, storage }) {
     });
 
     scope.post("/api/local-storage/objects", { bodyLimit: UPLOAD_BODY_LIMIT }, async (request, reply) => {
-      if (!request.isMultipart()) throw Object.assign(new Error("必须使用 multipart/form-data 上传"), { code: "STORAGE_UPLOAD_INVALID", statusCode: 415 });
+      if (!request.isMultipart()) throw Object.assign(new Error("必须使用 multipart/form-data 上传"), { code: "STORAGE_UPLOAD_INVALID", statusCode: 415, isBusinessError: true });
       const fields = {};
       let filePart = null;
       try {
         for await (const part of request.parts()) {
           if (part.type === "file") {
-            if (part.fieldname !== "file" || !part.filename) throw Object.assign(new Error("缺少上传文件字段 file"), { code: "STORAGE_UPLOAD_INVALID", statusCode: 400 });
+            if (part.fieldname !== "file" || !part.filename) throw Object.assign(new Error("缺少上传文件字段 file"), { code: "STORAGE_UPLOAD_INVALID", statusCode: 400, isBusinessError: true });
             filePart = part;
             break;
           }
@@ -50,12 +60,12 @@ export function registerLocalStorageRoutes(app, { config, storage }) {
         // busboy 限额（单文件超 10MiB / 部件数超限）：统一映射为 413，不泄漏内部细节。
         const multipartErrors = scope.multipartErrors || {};
         const tooLarge = [multipartErrors.RequestFileTooLargeError, multipartErrors.PartsLimitError, multipartErrors.FilesLimitError].some((kind) => kind && error instanceof kind);
-        if (tooLarge) throw Object.assign(new Error("上传文件过大"), { code: "STORAGE_UPLOAD_TOO_LARGE", statusCode: 413 });
+        if (tooLarge) throw Object.assign(new Error("上传文件过大"), { code: "STORAGE_UPLOAD_TOO_LARGE", statusCode: 413, isBusinessError: true });
         throw error;
       }
       // 客户端（H5/小程序）先写授权字段再追加文件；文件先到而授权不全即拒绝，不做流式猜测。
       const grant = verifyObjectGrant(config, { operation: "upload", key: fields.key, nonce: fields.nonce, size: fields.size, contentType: fields.contentType, expires: fields.expires, signature: fields.signature });
-      if (!filePart) throw Object.assign(new Error("缺少上传文件字段 file"), { code: "STORAGE_UPLOAD_INVALID", statusCode: 400 });
+      if (!filePart) throw Object.assign(new Error("缺少上传文件字段 file"), { code: "STORAGE_UPLOAD_INVALID", statusCode: 400, isBusinessError: true });
       const filePath = assertSafeKey(root, grant.key, [EVIDENCE_PREFIX]);
 
       // 先落临时文件再原子 link 占位：磁盘上要么是完整对象，要么什么都没有（不冒充成功）。
@@ -72,7 +82,7 @@ export function registerLocalStorageRoutes(app, { config, storage }) {
         try {
           for await (const chunk of filePart.file) {
             received += chunk.length;
-            if (received > grant.size) throw Object.assign(new Error("上传内容大小与授权不一致"), { code: "STORAGE_UPLOAD_SIZE_MISMATCH", statusCode: 413 });
+            if (received > grant.size) throw Object.assign(new Error("上传内容大小与授权不一致"), { code: "STORAGE_UPLOAD_SIZE_MISMATCH", statusCode: 413, isBusinessError: true });
             digest.update(chunk);
             await handle.write(chunk);
           }
@@ -81,7 +91,7 @@ export function registerLocalStorageRoutes(app, { config, storage }) {
         }
         if (received !== grant.size) {
           filePart.file.destroy?.();
-          throw Object.assign(new Error("上传内容大小与授权不一致"), { code: "STORAGE_UPLOAD_SIZE_MISMATCH", statusCode: 422 });
+          throw Object.assign(new Error("上传内容大小与授权不一致"), { code: "STORAGE_UPLOAD_SIZE_MISMATCH", statusCode: 422, isBusinessError: true });
         }
         const sha256 = digest.digest("hex");
         await mkdir(path.dirname(filePath), { recursive: true });
@@ -93,7 +103,7 @@ export function registerLocalStorageRoutes(app, { config, storage }) {
           const existing = await readFile(filePath);
           const existingSha = createHash("sha256").update(existing).digest("hex");
           if (existing.length !== received || existingSha !== sha256) {
-            throw Object.assign(new Error("对象已存在且内容不一致，禁止覆盖"), { code: "STORAGE_OBJECT_EXISTS", statusCode: 409 });
+            throw Object.assign(new Error("对象已存在且内容不一致，禁止覆盖"), { code: "STORAGE_OBJECT_EXISTS", statusCode: 409, isBusinessError: true });
           }
           // 幂等重放：补齐缺失的元数据旁车（历史写元数据中断的恢复场景），其余保持原样。
           replayEtag = existingSha;
@@ -124,13 +134,25 @@ export function registerLocalStorageRoutes(app, { config, storage }) {
       const grant = verifyObjectGrant(config, { operation: query.operation, key: query.key, expires: query.expires, signature: query.signature });
       const prefixes = grant.operation === "download" ? [EVIDENCE_PREFIX, EXPORT_PREFIX] : [EVIDENCE_PREFIX];
       const filePath = assertSafeKey(root, grant.key, prefixes);
+      const objectMissing = () => Object.assign(new Error("存储对象不存在或已删除"), { code: "STORAGE_OBJECT_MISSING", statusCode: 404, isBusinessError: true });
       let fileStat;
       try {
         fileStat = await stat(filePath);
       } catch (error) {
-        if (error?.code === "ENOENT") throw Object.assign(new Error("存储对象不存在或已删除"), { code: "STORAGE_OBJECT_MISSING", statusCode: 404 });
+        if (error?.code === "ENOENT") throw objectMissing();
         throw error;
       }
+      // 目录伪装成对象或符号链接逃逸出根目录都按不存在处理（404），绝不把 EISDIR/越界路径抛成 500。
+      if (!fileStat.isFile()) throw objectMissing();
+      const realRoot = await realpath(root);
+      let realFile;
+      try {
+        realFile = await realpath(filePath);
+      } catch (error) {
+        if (error?.code === "ENOENT") throw objectMissing();
+        throw error;
+      }
+      if (!realFile.startsWith(realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep)) throw objectMissing();
       let meta = null;
       try { meta = JSON.parse(await readFile(metaPath(grant.key), "utf8")); } catch { meta = null; }
       const remainingSeconds = Math.max(0, grant.expires - Math.floor(Date.now() / 1000));

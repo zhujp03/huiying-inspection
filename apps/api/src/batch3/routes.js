@@ -8,6 +8,7 @@ import { writeAudit } from "../audit.js";
 const attemptRow = (attempt) => ({ id: attempt.id, status: attempt.status, revision: Number(attempt.revision) });
 const versionRow = (version) => ({ id: version.id, name: version.template_name, versionLabel: `V${version.version_number}` });
 const hash = (value) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+const previewOptions = (row) => ({ ...(row.storage_version_id ? { versionId: row.storage_version_id } : {}), ...(row.declared_content_type ? { contentType: row.declared_content_type } : {}) });
 // 不得分问题照片现行有效上限（选填、全题开放；历史存量 >4 保留可提交，仅禁止新增）。
 const QUESTION_IMAGE_LIMIT = 4;
 
@@ -16,13 +17,13 @@ const QUESTION_IMAGE_LIMIT = 4;
 const otherRecordsView = async (db, cos, attemptId, { signPreviews = true } = {}) => {
   const highlights = await db.query("SELECT id,text FROM other_record_highlights WHERE attempt_id=$1 ORDER BY sort_order,id", [attemptId]);
   if (!highlights.rows.length) return [];
-  const photos = await db.query(`SELECT id,highlight_id,display_order,storage_key,status FROM other_record_highlight_photos
+  const photos = await db.query(`SELECT id,highlight_id,display_order,storage_key,storage_version_id,declared_content_type,status FROM other_record_highlight_photos
     WHERE attempt_id=$1 AND status='ready' ORDER BY highlight_id,display_order,id`, [attemptId]);
   const previewByPhoto = new Map();
   if (signPreviews) {
     await Promise.all(photos.rows.map(async (photo) => {
       try {
-        previewByPhoto.set(photo.id, (await cos.createPreviewUrl(photo.storage_key)).url);
+        previewByPhoto.set(photo.id, (await cos.createPreviewUrl(photo.storage_key, previewOptions(photo))).url);
       } catch {
         previewByPhoto.set(photo.id, null); // 单张预签名失败不阻断整页：按无预览呈现
       }
@@ -71,7 +72,7 @@ export function registerBatch3Routes(app, { pool, cos, config }) {
       COALESCE(e.audio_max_duration_seconds,10) audio_max_duration_seconds
       FROM questions q LEFT JOIN question_evidence_requirements e ON e.question_id=q.id WHERE q.version_id=$1 AND q.enabled ORDER BY q.question_number`, [attempt.questionnaire_version_id]);
     const answers = await client.query("SELECT * FROM question_answers WHERE attempt_id=$1", [attempt.id]);
-    const attachments = await client.query("SELECT question_id,id,type,mime_type,size_bytes,duration_seconds,storage_key FROM question_evidence_attachments WHERE attempt_id=$1 AND status='active' ORDER BY created_at", [attempt.id]);
+    const attachments = await client.query("SELECT question_id,id,type,mime_type,size_bytes,duration_seconds,storage_key,storage_version_id,declared_content_type FROM question_evidence_attachments WHERE attempt_id=$1 AND status='active' ORDER BY created_at", [attempt.id]);
     const attachmentsByQuestion = new Map();
     for (const item of attachments.rows) {
       const list = attachmentsByQuestion.get(item.question_id) || [];
@@ -81,7 +82,7 @@ export function registerBatch3Routes(app, { pool, cos, config }) {
     const previewsByQuestion = new Map();
     for (const [questionId, items] of attachmentsByQuestion) {
       previewsByQuestion.set(questionId, await Promise.all(items.map(async (item) => {
-        const preview = await cos.createPreviewUrl(item.storage_key);
+        const preview = await cos.createPreviewUrl(item.storage_key, previewOptions(item));
         return { id: item.id, type: item.type, mimeType: item.mime_type, sizeBytes: Number(item.size_bytes), durationSeconds: item.duration_seconds, status: "active", previewUrl: preview.url, previewExpiresAt: preview.expiresAt };
       })));
     }
@@ -281,10 +282,14 @@ export function registerBatch3Routes(app, { pool, cos, config }) {
         const key = await client.query("SELECT * FROM idempotency_keys WHERE id=$1 FOR UPDATE", [lease.keyId]);
         if (!campaign.rows[0] || !assignment.rows[0] || !attempt.rows[0] || key.rows[0]?.locked_by !== lease.lockedBy || attempt.rows[0].status !== "submitting" || attempt.rows[0].submit_token !== body.submitToken) throw app.jundeAuth.businessError("SUBMIT_RECOVERY_REQUIRED", "提交状态已变化，请刷新后重试", 409, { retryable: true });
         // 最终写入前复核：重锁 assignment 后状态可能已被管理员取消改变；取消竞态以取消方胜出，提交整体回滚。
+        // 逾期（含重锁期间刚过截止）优先按 TASK_OVERDUE 终止，catch 落 overdue；取消沿用既有取消码与文案。
+        const finalDeadline = assignment.rows[0].questionnaire_deadline_at || assignment.rows[0].due_at;
+        if (assignment.rows[0].status === "overdue" || new Date(finalDeadline) <= new Date()) throw app.jundeAuth.businessError("TASK_OVERDUE", "问卷已过最终截止时间，请等待管理员延期后刷新任务", 409, { requiresNewToken: true });
         if (assignment.rows[0].status !== "in_progress") throw app.jundeAuth.businessError("ASSIGNMENT_CANCELLED", "任务已被管理员取消，本次提交未生效", 409);
         const snapshot = { answers: occupied.answers, dishes: occupied.dishes, other: occupied.other, evidence: occupied.evidence, receipts: occupied.receipts, ocr: occupied.ocr };
-        // 分数清零计分：分类内清零题作答 unscored 时该分类启用题全部计 0，停用题残留作答照常计入（口径同 domain.applyScoreWipe）。
-        const wipe = applyScoreWipe(occupied.questions.map((question) => ({ id: question.id, category: question.category, maxScore: Number(question.max_score), scoreWipe: Boolean(question.is_score_wipe) })), occupied.answers.map((answer) => ({ questionId: answer.question_id, answer: answer.answer, awardedScore: Number(answer.awarded_score) })));
+        // 分数清零计分：分类内清零题作答 unscored 时该分类启用题全部计 0；停用题残留作答不参与计分（启用题集合即 occupied.questions）。
+        const enabledAnswerIds = new Set(occupied.questions.map((question) => question.id));
+        const wipe = applyScoreWipe(occupied.questions.map((question) => ({ id: question.id, category: question.category, maxScore: Number(question.max_score), scoreWipe: Boolean(question.is_score_wipe) })), occupied.answers.filter((answer) => enabledAnswerIds.has(answer.question_id)).map((answer) => ({ questionId: answer.question_id, answer: answer.answer, awardedScore: Number(answer.awarded_score) })));
         const totalScore = wipe.totalScore;
         const maxScore = occupied.questions.reduce((sum, question) => sum + Number(question.max_score), 0);
         const submissionId = uuidv7();
@@ -334,8 +339,18 @@ export function registerBatch3Routes(app, { pool, cos, config }) {
       const attempt = await attemptForOwner(client, attemptId, session.user_id, true);
       if (attempt.status !== "draft" || attempt.assignment_status !== "in_progress") throw app.jundeAuth.businessError("QUESTIONNAIRE_LOCKED", "当前问卷不能修改", 409);
       if (Number(attempt.revision) !== body.revision) throw app.jundeAuth.businessError("REVISION_CONFLICT", "内容已更新，请刷新后重试", 409);
-      const question = await client.query("SELECT max_score FROM questions WHERE id=$1 AND version_id=$2", [questionId, attempt.questionnaire_version_id]);
+      const question = await client.query("SELECT max_score FROM questions WHERE id=$1 AND version_id=$2 AND enabled", [questionId, attempt.questionnaire_version_id]);
       if (!question.rows[0]) throw app.jundeAuth.businessError("QUESTION_NOT_FOUND", "题目不存在", 404);
+      // 切回 scored：证据不再适用，active 证据标记删除、未完成的编辑会话取消（并清理其 staged 证据），
+      // 避免计分态仍挂着证据或编辑态继续写入。
+      const openSessions = await client.query("SELECT id FROM question_answer_edit_sessions WHERE attempt_id=$1 AND question_id=$2 AND status='open' FOR UPDATE", [attemptId, questionId]);
+      for (const item of openSessions.rows) {
+        await client.query("UPDATE question_answer_edit_sessions SET status='cancelled',cancelled_at=now() WHERE id=$1", [item.id]);
+        await discardStagedEvidence(client, item.id);
+      }
+      const discarded = await client.query(`UPDATE question_evidence_attachments SET status='deleted',cleanup_after=now()+INTERVAL '24 hours',verification_locked_by=NULL,verification_lease_expires_at=NULL,updated_at=now()
+        WHERE attempt_id=$1 AND question_id=$2 AND status='active' RETURNING id,storage_key`, [attemptId, questionId]);
+      await enqueueCleanup(client, discarded.rows);
       await client.query(`INSERT INTO question_answers (attempt_id,question_id,answer,awarded_score,issue_remark) VALUES ($1,$2,'scored',$3,'')
         ON CONFLICT (attempt_id,question_id) DO UPDATE SET answer='scored',awarded_score=EXCLUDED.awarded_score,issue_remark='',revision=question_answers.revision+1,updated_at=now()`, [attemptId, questionId, question.rows[0].max_score]);
       const updated = await client.query("UPDATE survey_attempts SET revision=revision+1,last_saved_at=now() WHERE id=$1 RETURNING revision", [attemptId]);
@@ -351,7 +366,7 @@ export function registerBatch3Routes(app, { pool, cos, config }) {
       COALESCE(e.image_required,false) image_required,COALESCE(e.audio_required,false) audio_required,
       COALESCE(e.image_min_count,0) image_min_count,COALESCE(e.audio_min_count,0) audio_min_count,
       COALESCE(e.audio_max_duration_seconds,10) audio_max_duration_seconds FROM questions q
-      LEFT JOIN question_evidence_requirements e ON e.question_id=q.id WHERE q.id=$1 AND q.version_id=$2`, [questionId, attempt.questionnaire_version_id]);
+      LEFT JOIN question_evidence_requirements e ON e.question_id=q.id WHERE q.id=$1 AND q.version_id=$2 AND q.enabled`, [questionId, attempt.questionnaire_version_id]);
     if (!question.rows[0]) throw app.jundeAuth.businessError("QUESTION_NOT_FOUND", "题目不存在", 404);
     return question.rows[0];
   };
@@ -371,6 +386,12 @@ export function registerBatch3Routes(app, { pool, cos, config }) {
     await enqueueCleanup(client, discarded.rows);
     return discarded.rows;
   };
+  // 预签名是网络调用：只允许在事务提交后执行（cos.js 约定：持锁事务内禁止外部网络调用）。
+  const activeAttachmentViews = (rows) => Promise.all(rows.map(async (item) => {
+    const preview = await cos.createPreviewUrl(item.storage_key, previewOptions(item));
+    return { id: item.id, type: item.type, mimeType: item.mime_type, sizeBytes: Number(item.size_bytes), durationSeconds: item.duration_seconds, status: "active", previewUrl: preview.url, previewExpiresAt: preview.expiresAt };
+  }));
+  const editSessionView = async ({ created, attachments }) => ({ id: created.id, status: created.status, draftIssueRemark: created.draft_issue_remark, activeAttachments: await activeAttachmentViews(attachments) });
 
   app.post("/api/questionnaires/secret/drafts/:id/questions/:questionId/edit-sessions", async (request) => {
     const session = await requireInspector(request);
@@ -388,19 +409,15 @@ export function registerBatch3Routes(app, { pool, cos, config }) {
       if (actualRevision !== body.baseAnswerRevision) throw app.jundeAuth.businessError("REVISION_CONFLICT", "内容已更新，请刷新后重试", 409);
       try {
         const created = await client.query("INSERT INTO question_answer_edit_sessions (id,attempt_id,question_id,base_answer_revision,status,draft_issue_remark,expires_at) VALUES ($1,$2,$3,$4,'open',$5,now()+INTERVAL '30 minutes') RETURNING *", [uuidv7(), attemptId, questionId, body.baseAnswerRevision, answer.rows[0]?.issue_remark || ""]);
-        const activeAttachments = await client.query("SELECT id,type,mime_type,size_bytes,duration_seconds,sha256,storage_key FROM question_evidence_attachments WHERE attempt_id=$1 AND question_id=$2 AND status='active' ORDER BY created_at", [attemptId, questionId]);
-        const attachments = await Promise.all(activeAttachments.rows.map(async (item) => {
-          const preview = await cos.createPreviewUrl(item.storage_key);
-          return { id: item.id, type: item.type, mimeType: item.mime_type, sizeBytes: Number(item.size_bytes), durationSeconds: item.duration_seconds, status: "active", previewUrl: preview.url, previewExpiresAt: preview.expiresAt };
-        }));
-        return { id: created.rows[0].id, status: created.rows[0].status, draftIssueRemark: created.rows[0].draft_issue_remark, activeAttachments: attachments };
+        const activeAttachments = await client.query("SELECT id,type,mime_type,size_bytes,duration_seconds,sha256,storage_key,storage_version_id,declared_content_type FROM question_evidence_attachments WHERE attempt_id=$1 AND question_id=$2 AND status='active' ORDER BY created_at", [attemptId, questionId]);
+        return { created: created.rows[0], attachments: activeAttachments.rows };
       } catch (error) {
         if (error.code === "23505") throw app.jundeAuth.businessError("EDIT_SESSION_EXISTS", "该题正在编辑中，请先完成或取消当前编辑", 409);
         throw error;
       }
     });
     try {
-      return await createOnce();
+      return await editSessionView(await createOnce());
     } catch (error) {
       if (error?.code !== "EDIT_SESSION_EXISTS") throw error;
       // 恢复语义：撞 (attempt_id,question_id) open 唯一索引说明存在本人未过期的编辑会话
@@ -411,20 +428,13 @@ export function registerBatch3Routes(app, { pool, cos, config }) {
         const recovered = await app.jundeAuth.transaction(async (client) => {
           const existing = await client.query("SELECT * FROM question_answer_edit_sessions WHERE attempt_id=$1 AND question_id=$2 AND status='open' AND expires_at>now() FOR UPDATE", [attemptId, questionId]);
           if (!existing.rows[0]) return null;
-          const activeAttachments = await client.query("SELECT id,type,mime_type,size_bytes,duration_seconds,storage_key FROM question_evidence_attachments WHERE attempt_id=$1 AND question_id=$2 AND status='active' ORDER BY created_at", [attemptId, questionId]);
-          return { found: existing.rows[0], attachments: activeAttachments.rows };
+          const activeAttachments = await client.query("SELECT id,type,mime_type,size_bytes,duration_seconds,storage_key,storage_version_id,declared_content_type FROM question_evidence_attachments WHERE attempt_id=$1 AND question_id=$2 AND status='active' ORDER BY created_at", [attemptId, questionId]);
+          return { created: existing.rows[0], attachments: activeAttachments.rows };
         });
-        if (recovered) {
-          // 凭证刷新可能走网络：预签名放在事务外（cos.js 约定：持锁事务内禁止外部网络调用）。
-          const attachments = await Promise.all(recovered.attachments.map(async (item) => {
-            const preview = await cos.createPreviewUrl(item.storage_key);
-            return { id: item.id, type: item.type, mimeType: item.mime_type, sizeBytes: Number(item.size_bytes), durationSeconds: item.duration_seconds, status: "active", previewUrl: preview.url, previewExpiresAt: preview.expiresAt };
-          }));
-          return { id: recovered.found.id, status: recovered.found.status, draftIssueRemark: recovered.found.draft_issue_remark, activeAttachments: attachments };
-        }
+        if (recovered) return editSessionView(recovered);
         // 竞态：会话刚被取消/过期清扫 → 重试创建一次；再撞 23505 则回到恢复查询。
         try {
-          return await createOnce();
+          return await editSessionView(await createOnce());
         } catch (retryError) {
           if (retryError?.code !== "EDIT_SESSION_EXISTS") throw retryError;
         }
@@ -441,7 +451,8 @@ export function registerBatch3Routes(app, { pool, cos, config }) {
     const body = EditSessionPatchSchema.parse(request.body);
     return app.jundeAuth.transaction(async (client) => {
       const attempt = await attemptForOwner(client, attemptId, session.user_id, true);
-      if (attempt.status !== "draft" || Number(attempt.revision) !== body.revision) throw app.jundeAuth.businessError("REVISION_CONFLICT", "内容已更新，请刷新后重试", 409);
+      if (attempt.status !== "draft" || attempt.assignment_status !== "in_progress") throw app.jundeAuth.businessError("QUESTIONNAIRE_LOCKED", "当前问卷不能修改", 409);
+      if (Number(attempt.revision) !== body.revision) throw app.jundeAuth.businessError("REVISION_CONFLICT", "内容已更新，请刷新后重试", 409);
       const edit = await lockedSession(client, attemptId, questionId, editSessionId);
       if (edit.status !== "open" || new Date(edit.expires_at) <= new Date()) throw app.jundeAuth.businessError("EDIT_SESSION_EXPIRED", "编辑会话已过期，请重新打开", 409);
       await client.query("UPDATE question_answer_edit_sessions SET draft_issue_remark=$2 WHERE id=$1", [editSessionId, body.draftIssueRemark]);
@@ -457,7 +468,8 @@ export function registerBatch3Routes(app, { pool, cos, config }) {
     const body = EditSessionConfirmSchema.parse(request.body);
     return app.jundeAuth.transaction(async (client) => {
       const attempt = await attemptForOwner(client, attemptId, session.user_id, true);
-      if (attempt.status !== "draft" || Number(attempt.revision) !== body.revision) throw app.jundeAuth.businessError("REVISION_CONFLICT", "内容已更新，请刷新后重试", 409);
+      if (attempt.status !== "draft" || attempt.assignment_status !== "in_progress") throw app.jundeAuth.businessError("QUESTIONNAIRE_LOCKED", "当前问卷不能修改", 409);
+      if (Number(attempt.revision) !== body.revision) throw app.jundeAuth.businessError("REVISION_CONFLICT", "内容已更新，请刷新后重试", 409);
       const question = await lockedQuestion(client, attempt, questionId);
       const edit = await lockedSession(client, attemptId, questionId, editSessionId);
       if (edit.status !== "open" || new Date(edit.expires_at) <= new Date()) throw app.jundeAuth.businessError("EDIT_SESSION_EXPIRED", "编辑会话已过期，请重新打开", 409);
@@ -468,10 +480,16 @@ export function registerBatch3Routes(app, { pool, cos, config }) {
           OR (attachment.status='staged_ready' AND attachment.edit_session_id=$3)
         ) GROUP BY attachment.type`, [attemptId, questionId, editSessionId]) : { rows: [] };
       const evidenceCounts = Object.fromEntries(evidence.rows.map((item) => [item.type, item.count]));
-      const evidenceMaxDuration = await client.query("SELECT COALESCE(max(duration_seconds),0)::int max_duration FROM question_evidence_attachments WHERE attempt_id=$1 AND question_id=$2 AND type='audio' AND status='active'", [attemptId, questionId]);
+      // 录音时长与上面计数同口径：本会话 staged_ready 计入，标记待删的 active 不计入。
+      const evidenceMaxDuration = await client.query(`SELECT COALESCE(max(attachment.duration_seconds),0)::int max_duration
+        FROM question_evidence_attachments attachment
+        WHERE attachment.attempt_id=$1 AND attachment.question_id=$2 AND attachment.type='audio' AND (
+          (attachment.status='active' AND NOT EXISTS (SELECT 1 FROM question_answer_edit_session_removals removal WHERE removal.edit_session_id=$3 AND removal.attachment_id=attachment.id))
+          OR (attachment.status='staged_ready' AND attachment.edit_session_id=$3)
+        )`, [attemptId, questionId, editSessionId]);
       // 问题照片选填：历史 image_required/image_min_count 配置不再作为确认门槛（无照片+说明可确认）；
       // 音频要求保持既有口径。照片张数上限由上传 init 强制；存量超限照片保留可确认，仅禁止新增。
-      if (body.answer === "unscored" && (!edit.draft_issue_remark.trim() || evidenceCounts.audio < question.audio_min_count)) throw app.jundeAuth.businessError(!edit.draft_issue_remark.trim() ? "ISSUE_REMARK_REQUIRED" : "EVIDENCE_REQUIRED", !edit.draft_issue_remark.trim() ? "不得分说明不能为空" : "该题需要上传所需证据后才能确认", 422);
+      if (body.answer === "unscored" && (!edit.draft_issue_remark.trim() || (evidenceCounts.audio || 0) < Number(question.audio_min_count || 0))) throw app.jundeAuth.businessError(!edit.draft_issue_remark.trim() ? "ISSUE_REMARK_REQUIRED" : "EVIDENCE_REQUIRED", !edit.draft_issue_remark.trim() ? "不得分说明不能为空" : "该题需要上传所需证据后才能确认", 422);
       if (body.answer === "unscored" && Number(evidenceMaxDuration.rows[0].max_duration) > Number(question.audio_max_duration_seconds)) throw app.jundeAuth.businessError("EVIDENCE_LIMIT_EXCEEDED", "该题录音时长超出上限", 422);
       const current = await client.query("SELECT revision FROM question_answers WHERE attempt_id=$1 AND question_id=$2 FOR UPDATE", [attemptId, questionId]);
       if (Number(current.rows[0]?.revision || 0) !== Number(edit.base_answer_revision)) throw app.jundeAuth.businessError("REVISION_CONFLICT", "内容已更新，请刷新后重试", 409);
@@ -501,7 +519,7 @@ export function registerBatch3Routes(app, { pool, cos, config }) {
     const editSessionId = SecureUuidSchema.parse(request.params.editSessionId);
     return app.jundeAuth.transaction(async (client) => {
       const attempt = await attemptForOwner(client, attemptId, session.user_id, true);
-      if (attempt.status !== "draft") throw app.jundeAuth.businessError("QUESTIONNAIRE_LOCKED", "当前问卷不能修改", 409);
+      if (attempt.status !== "draft" || attempt.assignment_status !== "in_progress") throw app.jundeAuth.businessError("QUESTIONNAIRE_LOCKED", "当前问卷不能修改", 409);
       const edit = await lockedSession(client, attemptId, questionId, editSessionId);
       if (edit.status !== "open") throw app.jundeAuth.businessError("EDIT_SESSION_CLOSED", "编辑会话已关闭", 409);
       await client.query("UPDATE question_answer_edit_sessions SET status='cancelled',cancelled_at=now() WHERE id=$1", [editSessionId]);
@@ -560,9 +578,21 @@ export function registerBatch3Routes(app, { pool, cos, config }) {
       const edit = await lockedSession(client, attemptId, questionId, editSessionId);
       if (edit.status !== "open" || new Date(edit.expires_at) <= new Date()) throw app.jundeAuth.businessError("EDIT_SESSION_EXPIRED", "编辑会话已过期，请重新打开", 409);
       const existing = await client.query("SELECT * FROM question_evidence_attachments WHERE edit_session_id=$1 AND client_file_id=$2 FOR UPDATE", [editSessionId, body.clientFileId]);
-      const attachment = existing.rows[0] || (await client.query(`INSERT INTO question_evidence_attachments (id,attempt_id,question_id,type,storage_key,edit_session_id,status,client_file_id,upload_nonce,declared_content_type,declared_size_bytes,duration_seconds)
-        VALUES ($1,$2,$3,$4,$5,$6,'staged_uploading',$7,$8,$9,$10,$11) RETURNING *`, [uuidv7(), attemptId, questionId, body.type, `attempts/${attemptId}/question-evidence/${uuidv7()}/${cos.newObjectSuffix()}`, editSessionId, body.clientFileId, uuidv7(), body.mimeType, body.sizeBytes, body.durationSeconds || null])).rows[0];
-      if (attachment.type !== body.type || Number(attachment.declared_size_bytes) !== body.sizeBytes || attachment.declared_content_type !== body.mimeType) throw app.jundeAuth.businessError("EVIDENCE_UPLOAD_CONFLICT", "同一文件标识的上传内容不一致", 409);
+      let attachment = existing.rows[0];
+      if (attachment) {
+        if (attachment.type !== body.type || Number(attachment.declared_size_bytes) !== body.sizeBytes || String(attachment.declared_content_type).split(";")[0].trim().toLowerCase() !== baseMime) throw app.jundeAuth.businessError("EVIDENCE_UPLOAD_CONFLICT", "同一文件标识的上传内容不一致", 409);
+        const verifying = attachment.status === "staged_uploading" && attachment.verification_lease_expires_at && new Date(attachment.verification_lease_expires_at) > new Date();
+        // 已终态或正在校验：绝不再签发可写凭据；旧客户端断言 uploadTarget 非空，只能用标准 409 表达。
+        if (["staged_ready", "active", "deleted"].includes(attachment.status) || verifying) throw app.jundeAuth.businessError("EVIDENCE_UPLOAD_CONFLICT", "该文件已上传或正在校验，请勿重复上传", 409);
+        if (attachment.status === "failed") {
+          // 失败重试换新对象 key 与凭据：旧对象可能已被写入、旧 nonce 也可能被校验租约污染。
+          attachment = (await client.query(`UPDATE question_evidence_attachments SET status='staged_uploading',storage_key=$2,upload_nonce=$3,duration_seconds=$4,verification_locked_by=NULL,verification_lease_expires_at=NULL,updated_at=now()
+            WHERE id=$1 RETURNING *`, [attachment.id, `attempts/${attemptId}/question-evidence/${uuidv7()}/${cos.newObjectSuffix()}`, uuidv7(), body.durationSeconds || null])).rows[0];
+        }
+      } else {
+        attachment = (await client.query(`INSERT INTO question_evidence_attachments (id,attempt_id,question_id,type,storage_key,edit_session_id,status,client_file_id,upload_nonce,declared_content_type,declared_size_bytes,duration_seconds)
+          VALUES ($1,$2,$3,$4,$5,$6,'staged_uploading',$7,$8,$9,$10,$11) RETURNING *`, [uuidv7(), attemptId, questionId, body.type, `attempts/${attemptId}/question-evidence/${uuidv7()}/${cos.newObjectSuffix()}`, editSessionId, body.clientFileId, uuidv7(), baseMime, body.sizeBytes, body.durationSeconds || null])).rows[0];
+      }
       if (body.type === "audio" && Number(body.durationSeconds) > Number(question.audio_max_duration_seconds)) throw app.jundeAuth.businessError("EVIDENCE_LIMIT_EXCEEDED", `录音时长不能超过 ${question.audio_max_duration_seconds} 秒`, 422);
       const maxCount = body.type === "image" ? QUESTION_IMAGE_LIMIT : 3;
       // 有效张数与 confirm 同口径：active 扣除本会话已标记删除（question_answer_edit_session_removals），
@@ -573,7 +603,8 @@ export function registerBatch3Routes(app, { pool, cos, config }) {
           OR (attachment.status IN ('staged_uploading','staged_ready') AND attachment.edit_session_id=$4)
         )`, [attemptId, questionId, body.type, editSessionId]);
       if (count.rows[0].count > maxCount) throw app.jundeAuth.businessError("EVIDENCE_LIMIT_EXCEEDED", body.type === "image" ? `该题最多上传 ${maxCount} 张照片` : "该题音频数量已达上限", 422);
-      const target = cos.createPostTarget({ key: attachment.storage_key, sizeBytes: attachment.declared_size_bytes, uploadNonce: attachment.upload_nonce, contentType: attachment.declared_content_type });
+      // declared_size_bytes 是 bigint，pg 返回字符串；存储层按 number 做精确大小/策略校验。
+      const target = cos.createPostTarget({ key: attachment.storage_key, sizeBytes: Number(attachment.declared_size_bytes), uploadNonce: attachment.upload_nonce, contentType: baseMime });
       await client.query("UPDATE question_evidence_attachments SET upload_target_expires_at=$2,updated_at=now() WHERE id=$1", [attachment.id, target.expiresAt]);
       return { statusCode: existing.rows[0] ? 200 : 201, body: { attachmentId: attachment.id, uploadToken: attachment.upload_nonce, status: attachment.status, uploadTarget: target } };
     });
@@ -606,36 +637,33 @@ export function registerBatch3Routes(app, { pool, cos, config }) {
     if (reservation.pending) return reply.header("Retry-After", "1").code(202).send({ id: attachmentId, status: "verifying" });
     let verified;
     try {
-      // cos.js 魔数闸不含 webm 且该文件红线外，故 batch3 内做等价最小校验（nonce 头复核不可用，以 policy 签名链为准）。
-      const declaredBase = String(reservation.attachment.declared_content_type).split(";")[0].trim().toLowerCase();
-      if (reservation.attachment.type === "audio" && declaredBase === "audio/webm") {
-        const objectBody = await cos.readObject(reservation.attachment.storage_key);
-        const expectedSizeBytes = Number(reservation.attachment.declared_size_bytes);
-        const isEbml = Buffer.isBuffer(objectBody) && objectBody.length >= 4 && objectBody[0] === 0x1a && objectBody[1] === 0x45 && objectBody[2] === 0xdf && objectBody[3] === 0xa3;
-        if (!isEbml || objectBody.length !== expectedSizeBytes) throw app.jundeAuth.businessError("EVIDENCE_FILE_INVALID", "文件内容与声明类型不符", 422);
-        verified = { sizeBytes: objectBody.length, mimeType: reservation.attachment.declared_content_type, sha256: createHash("sha256").update(objectBody).digest("hex"), storageVersionId: null, durationSeconds: null };
-      } else {
-        verified = await cos.verifyObject({ key: reservation.attachment.storage_key, uploadNonce: reservation.attachment.upload_nonce, expectedSizeBytes: reservation.attachment.declared_size_bytes, type: reservation.attachment.type, declaredContentType: reservation.attachment.declared_content_type });
-      }
+      // 统一走存储层校验（含 webm 的 EBML 魔数闸）：旁路会跳过 uploadNonce、丢弃 storageVersionId 并整对象读入内存。
+      verified = await cos.verifyObject({ key: reservation.attachment.storage_key, uploadNonce: reservation.attachment.upload_nonce, expectedSizeBytes: Number(reservation.attachment.declared_size_bytes), type: reservation.attachment.type, declaredContentType: reservation.attachment.declared_content_type });
     } catch (error) {
       await app.jundeAuth.transaction(async (client) => client.query("UPDATE question_evidence_attachments SET status='failed',verification_locked_by=NULL,verification_lease_expires_at=NULL,updated_at=now() WHERE id=$1 AND verification_locked_by=$2", [attachmentId, leaseOwner]));
       if (error.statusCode) throw error;
       throw app.jundeAuth.businessError("EVIDENCE_VERIFY_FAILED", "附件校验失败，请重新上传", 422);
     }
-    return app.jundeAuth.transaction(async (client) => {
-      const attempt = await attemptForOwner(client, attemptId, session.user_id, true);
-      const edit = await lockedSession(client, attemptId, questionId, editSessionId);
-      const found = await client.query("SELECT * FROM question_evidence_attachments WHERE id=$1 AND attempt_id=$2 AND question_id=$3 AND edit_session_id=$4 FOR UPDATE", [attachmentId, attemptId, questionId, editSessionId]);
-      const attachment = found.rows[0];
-      if (!attachment || attachment.verification_locked_by !== leaseOwner || attachment.upload_nonce !== body.uploadToken) throw app.jundeAuth.businessError("EVIDENCE_VERIFY_STALE", "附件校验已失效，请重新上传", 409);
-      if (attempt.status !== "draft" || attempt.assignment_status !== "in_progress" || edit.status !== "open") {
-        await client.query("UPDATE question_evidence_attachments SET status='failed',verification_locked_by=NULL,verification_lease_expires_at=NULL,updated_at=now() WHERE id=$1", [attachmentId]);
-        throw app.jundeAuth.businessError("QUESTIONNAIRE_LOCKED", "当前问卷不能修改", 409);
+    try {
+      return await app.jundeAuth.transaction(async (client) => {
+        const attempt = await attemptForOwner(client, attemptId, session.user_id, true);
+        const edit = await lockedSession(client, attemptId, questionId, editSessionId);
+        const found = await client.query("SELECT * FROM question_evidence_attachments WHERE id=$1 AND attempt_id=$2 AND question_id=$3 AND edit_session_id=$4 FOR UPDATE", [attachmentId, attemptId, questionId, editSessionId]);
+        const attachment = found.rows[0];
+        if (!attachment || attachment.verification_locked_by !== leaseOwner || attachment.upload_nonce !== body.uploadToken) throw app.jundeAuth.businessError("EVIDENCE_VERIFY_STALE", "附件校验已失效，请重新上传", 409);
+        if (attempt.status !== "draft" || attempt.assignment_status !== "in_progress") throw app.jundeAuth.businessError("QUESTIONNAIRE_LOCKED", "当前问卷不能修改", 409);
+        if (edit.status !== "open" || new Date(edit.expires_at) <= new Date()) throw app.jundeAuth.businessError("EDIT_SESSION_EXPIRED", "编辑会话已过期，请重新打开", 409);
+        const finalized = await client.query("UPDATE question_evidence_attachments SET status='staged_ready',size_bytes=$2,mime_type=$3,sha256=$4,storage_version_id=$5,duration_seconds=COALESCE($6,duration_seconds),verification_locked_by=NULL,verification_lease_expires_at=NULL,updated_at=now() WHERE id=$1 RETURNING *", [attachmentId, verified.sizeBytes, verified.mimeType, verified.sha256, verified.storageVersionId, verified.durationSeconds]);
+        const updated = await client.query("UPDATE survey_attempts SET revision=revision+1,last_saved_at=now() WHERE id=$1 RETURNING revision", [attemptId]);
+        await writeAudit(client, session, "evidence_uploaded", "assignment", attempt.assignment_id, { attemptId, questionId, attachmentId, type: attachment.type, sizeBytes: verified.sizeBytes });
+        return { id: finalized.rows[0].id, status: finalized.rows[0].status, revision: Number(updated.rows[0].revision) };
+      });
+    } catch (error) {
+      // 失败态与租约释放必须在主事务回滚之外独立落库：否则 60 秒租约泄漏，客户端重试只会一直 202。
+      if (error?.code === "QUESTIONNAIRE_LOCKED" || error?.code === "EDIT_SESSION_EXPIRED") {
+        await app.jundeAuth.transaction(async (client) => client.query("UPDATE question_evidence_attachments SET status='failed',verification_locked_by=NULL,verification_lease_expires_at=NULL,updated_at=now() WHERE id=$1 AND verification_locked_by=$2", [attachmentId, leaseOwner]));
       }
-      const finalized = await client.query("UPDATE question_evidence_attachments SET status='staged_ready',size_bytes=$2,mime_type=$3,sha256=$4,storage_version_id=$5,duration_seconds=COALESCE($6,duration_seconds),verification_locked_by=NULL,verification_lease_expires_at=NULL,updated_at=now() WHERE id=$1 RETURNING *", [attachmentId, verified.sizeBytes, verified.mimeType, verified.sha256, verified.storageVersionId, verified.durationSeconds]);
-      const updated = await client.query("UPDATE survey_attempts SET revision=revision+1,last_saved_at=now() WHERE id=$1 RETURNING revision", [attemptId]);
-      await writeAudit(client, session, "evidence_uploaded", "assignment", attempt.assignment_id, { attemptId, questionId, attachmentId, type: attachment.type, sizeBytes: verified.sizeBytes });
-      return { id: finalized.rows[0].id, status: finalized.rows[0].status, revision: Number(updated.rows[0].revision) };
-    });
+      throw error;
+    }
   });
 }

@@ -24,13 +24,7 @@ const storage = {
   newObjectSuffix: () => "test-object",
   createPostTarget: ({ key }) => ({ method: "POST", url: "https://private.example.test", fileFieldName: "file", formData: { key }, expiresAt: new Date(Date.now() + 60_000).toISOString() }),
   verifyObject: async ({ expectedSizeBytes }) => ({ sizeBytes: expectedSizeBytes, mimeType: "image/jpeg", sha256: "a".repeat(64), storageVersionId: "version-one", durationSeconds: null }),
-  // webm complete 分支专用（routes.js 对 audio/webm 附件改走 readObject 自校验）：用例内按需覆写。
-  readObject: async () => { throw new Error("readObject stub 未在本用例配置"); },
 };
-
-// 构造指定长度的文件头 Buffer：webm 用 EBML 魔数，错档用 ID3（mp3 头，webm 分支应判魔数不符）。
-const ebmlBuffer = (sizeBytes) => { const buffer = Buffer.alloc(sizeBytes); buffer[0] = 0x1a; buffer[1] = 0x45; buffer[2] = 0xdf; buffer[3] = 0xa3; return buffer; };
-const id3Buffer = (sizeBytes) => { const buffer = Buffer.alloc(sizeBytes); buffer.write("ID3", 0, "ascii"); return buffer; };
 
 async function seedWorld(pool, { imageMaxCount = 2, audioMaxDurationSeconds = 5 } = {}) {
   const passwords = createPasswordService();
@@ -132,6 +126,8 @@ describe.sequential("evidence limits", () => {
 
   test("存量超限照片保留可确认；新增一律被 init 拦截（2026-10 照片选填兼容语义）", async () => {
     const world = await seedWorld(pool, { imageMaxCount: 1, audioMaxDurationSeconds: 10 });
+    // 本用例只关心照片上限：关闭音频必填（0 音频 confirm 拒绝已由独立用例覆盖）。
+    await pool.query("UPDATE question_evidence_requirements SET audio_required=false,audio_min_count=0 WHERE question_id=$1", [world.questionId]);
     const app = buildApp({ config, pool, logger: false, providers, storage });
     const { inspectorHeaders, attemptId } = await inspectorAttempt(app, world.assignmentId);
     const edit = await app.inject({ method: "POST", url: `/api/questionnaires/secret/drafts/${attemptId}/questions/${world.questionId}/edit-sessions`, headers: inspectorHeaders, payload: { baseAnswerRevision: 0, targetAnswer: "unscored" } });
@@ -174,7 +170,53 @@ describe.sequential("evidence limits", () => {
     await app.close();
   });
 
-  test("complete verifies webm magic and declared size, failing attachments keep failed status, mp4 path still routes verifyObject", async () => {
+  test("confirm rejects unscored with zero audio when audio_min_count=1 (no undefined comparison bypass)", async () => {
+    const world = await seedWorld(pool, { imageMaxCount: 2, audioMaxDurationSeconds: 10 });
+    const app = buildApp({ config, pool, logger: false, providers, storage });
+    const { inspectorHeaders, attemptId } = await inspectorAttempt(app, world.assignmentId);
+    const edit = await app.inject({ method: "POST", url: `/api/questionnaires/secret/drafts/${attemptId}/questions/${world.questionId}/edit-sessions`, headers: inspectorHeaders, payload: { baseAnswerRevision: 0, targetAnswer: "unscored" } });
+    expect(edit.statusCode, edit.body).toBe(200);
+    const editSessionId = edit.json().id;
+    const patched = await app.inject({ method: "PATCH", url: `/api/questionnaires/secret/drafts/${attemptId}/questions/${world.questionId}/edit-sessions/${editSessionId}`, headers: inspectorHeaders, payload: { draftIssueRemark: "无音频测试", revision: 0 } });
+    expect(patched.statusCode, patched.body).toBe(200);
+    const confirmed = await app.inject({ method: "POST", url: `/api/questionnaires/secret/drafts/${attemptId}/questions/${world.questionId}/edit-sessions/${editSessionId}/confirm`, headers: inspectorHeaders, payload: { answer: "unscored", revision: 0 } });
+    expect(confirmed.statusCode, confirmed.body).toBe(422);
+    expect(confirmed.json().error.code).toBe("EVIDENCE_REQUIRED");
+    await app.close();
+  });
+
+  test("confirm duration uses the same scope as the count: pending-removal active audio excluded, staged audio included", async () => {
+    const world = await seedWorld(pool, { imageMaxCount: 2, audioMaxDurationSeconds: 10 });
+    const app = buildApp({ config, pool, logger: false, providers, storage });
+    const { inspectorHeaders, attemptId } = await inspectorAttempt(app, world.assignmentId);
+    const edit = await app.inject({ method: "POST", url: `/api/questionnaires/secret/drafts/${attemptId}/questions/${world.questionId}/edit-sessions`, headers: inspectorHeaders, payload: { baseAnswerRevision: 0, targetAnswer: "unscored" } });
+    expect(edit.statusCode, edit.body).toBe(200);
+    const editSessionId = edit.json().id;
+    // 存量 20 秒 active 音频 + 本会话 5 秒 staged 音频
+    const legacyAudioId = uuidv7();
+    await pool.query(`INSERT INTO question_evidence_attachments (id,attempt_id,question_id,type,storage_key,edit_session_id,status,client_file_id,upload_nonce,declared_content_type,declared_size_bytes,duration_seconds)
+      VALUES ($1,$2,$3,'audio','legacy-audio-20s',$4,'active',gen_random_uuid(),gen_random_uuid(),'audio/mpeg',400,20)`, [legacyAudioId, attemptId, world.questionId, editSessionId]);
+    const uploadUrl = `/api/questionnaires/secret/drafts/${attemptId}/questions/${world.questionId}/edit-sessions/${editSessionId}/evidence-uploads`;
+    const init = await app.inject({ method: "POST", url: uploadUrl, headers: inspectorHeaders, payload: { clientFileId: uuidv7(), type: "audio", mimeType: "audio/mpeg", sizeBytes: 300, durationSeconds: 5 } });
+    expect(init.statusCode, init.body).toBe(201);
+    const completed = await app.inject({ method: "POST", url: `${uploadUrl}/${init.json().attachmentId}/complete`, headers: inspectorHeaders, payload: { uploadToken: init.json().uploadToken, sizeBytes: 300, durationSeconds: 5 } });
+    expect(completed.statusCode, completed.body).toBe(200);
+    const revision = Number((await pool.query("SELECT revision FROM survey_attempts WHERE id=$1", [attemptId])).rows[0].revision);
+    expect((await app.inject({ method: "PATCH", url: `/api/questionnaires/secret/drafts/${attemptId}/questions/${world.questionId}/edit-sessions/${editSessionId}`, headers: inspectorHeaders, payload: { draftIssueRemark: "时长口径", revision } })).statusCode).toBe(200);
+    // 未标记删除时 20 秒存量仍参与上限判定 → 拒绝
+    const tooLong = await app.inject({ method: "POST", url: `/api/questionnaires/secret/drafts/${attemptId}/questions/${world.questionId}/edit-sessions/${editSessionId}/confirm`, headers: inspectorHeaders, payload: { answer: "unscored", revision } });
+    expect(tooLong.statusCode, tooLong.body).toBe(422);
+    expect(tooLong.json().error.code).toBe("EVIDENCE_LIMIT_EXCEEDED");
+    // 标记删除该 active 音频后：计数与时长都只看 staged 的 5 秒 → 通过
+    const removed = await app.inject({ method: "DELETE", url: `/api/questionnaires/secret/drafts/${attemptId}/questions/${world.questionId}/edit-sessions/${editSessionId}/evidence/${legacyAudioId}`, headers: inspectorHeaders });
+    expect(removed.statusCode, removed.body).toBe(200);
+    expect(removed.json().status).toBe("pending_removal");
+    const confirmed = await app.inject({ method: "POST", url: `/api/questionnaires/secret/drafts/${attemptId}/questions/${world.questionId}/edit-sessions/${editSessionId}/confirm`, headers: inspectorHeaders, payload: { answer: "unscored", revision } });
+    expect(confirmed.statusCode, confirmed.body).toBe(200);
+    await app.close();
+  });
+
+  test("complete routes every declared type through verifyObject (webm included) and marks failures failed", async () => {
     const world = await seedWorld(pool, { imageMaxCount: 2, audioMaxDurationSeconds: 10 });
     const app = buildApp({ config, pool, logger: false, providers, storage });
     const { inspectorHeaders, attemptId } = await inspectorAttempt(app, world.assignmentId);
@@ -194,48 +236,40 @@ describe.sequential("evidence limits", () => {
     });
     const attachmentStatus = async (attachmentId) => (await pool.query("SELECT status FROM question_evidence_attachments WHERE id=$1", [attachmentId])).rows[0].status;
 
-    // webm：EBML 魔数 + 长度一致 → staged_ready
-    storage.readObject = async () => ebmlBuffer(512);
-    const webm = await initAudio("audio/webm;codecs=opus", 512);
-    const webmDone = await completeAudio(webm, 512);
-    expect(webmDone.statusCode, webmDone.body).toBe(200);
-    expect(webmDone.json().status).toBe("staged_ready");
-    // webm 分支的 sha256 由服务端对对象实体计算（区别于 cos.verifyObject 注入值），落库必须是 64 位小写十六进制
-    expect((await pool.query("SELECT sha256 FROM question_evidence_attachments WHERE id=$1", [webm.attachmentId])).rows[0].sha256).toMatch(/^[0-9a-f]{64}$/);
-
-    // webm：错误魔数（ID3，长度一致）→ 422 且附件置 failed
-    storage.readObject = async () => id3Buffer(513);
-    const wrongMagic = await initAudio("audio/webm", 513);
-    const wrongMagicDone = await completeAudio(wrongMagic, 513);
-    expect(wrongMagicDone.statusCode).toBe(422);
-    expect(wrongMagicDone.json().error.code).toBe("EVIDENCE_FILE_INVALID");
-    expect(await attachmentStatus(wrongMagic.attachmentId)).toBe("failed");
-
-    // webm：长度与 declared_size_bytes 不符 → 422 且附件置 failed
-    storage.readObject = async () => ebmlBuffer(999);
-    const wrongSize = await initAudio("audio/webm", 514);
-    const wrongSizeDone = await completeAudio(wrongSize, 514);
-    expect(wrongSizeDone.statusCode).toBe(422);
-    expect(wrongSizeDone.json().error.code).toBe("EVIDENCE_FILE_INVALID");
-    expect(await attachmentStatus(wrongSize.attachmentId)).toBe("failed");
-
-    // iOS mp4 路径：仍走 cos.verifyObject（stub 记录调用），不被 webm 分支劫持 → staged_ready
-    let verifyObjectCalls = 0;
+    const calls = [];
     const originalVerifyObject = storage.verifyObject;
-    const originalReadObject = storage.readObject;
     storage.verifyObject = async (args) => {
-      verifyObjectCalls += 1;
-      return { sizeBytes: Number(args.expectedSizeBytes), mimeType: args.declaredContentType, sha256: "c".repeat(64), storageVersionId: "mp4-version", durationSeconds: null };
+      calls.push(args);
+      return { sizeBytes: Number(args.expectedSizeBytes), mimeType: args.declaredContentType, sha256: "c".repeat(64), storageVersionId: "webm-version", durationSeconds: null };
     };
     try {
+      // Chrome 产出的 codecs 后缀在 init 归一化为 baseMime，complete 走统一 verifyObject（nonce/大小/魔数由存储层负责）
+      const webm = await initAudio("audio/webm;codecs=opus", 512);
+      const webmDone = await completeAudio(webm, 512);
+      expect(webmDone.statusCode, webmDone.body).toBe(200);
+      expect(webmDone.json().status).toBe("staged_ready");
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toMatchObject({ expectedSizeBytes: 512, uploadNonce: webm.uploadToken, type: "audio", declaredContentType: "audio/webm" });
+      expect((await pool.query("SELECT sha256,storage_version_id FROM question_evidence_attachments WHERE id=$1", [webm.attachmentId])).rows[0]).toMatchObject({ sha256: "c".repeat(64), storage_version_id: "webm-version" });
+
+      // iOS mp4 同一条路径
       const mp4 = await initAudio("audio/mp4", 515);
-      const mp4Done = await completeAudio(mp4, 515);
-      expect(mp4Done.statusCode, mp4Done.body).toBe(200);
-      expect(mp4Done.json().status).toBe("staged_ready");
-      expect(verifyObjectCalls).toBe(1);
+      expect((await completeAudio(mp4, 515)).statusCode).toBe(200);
+      expect(calls).toHaveLength(2);
+      expect(calls[1].declaredContentType).toBe("audio/mp4");
+
+      // verifyObject 失败（内容与声明不符）→ 422 且附件置 failed，租约清空
+      storage.verifyObject = async () => { throw Object.assign(new Error("文件内容与声明类型不符"), { code: "EVIDENCE_FILE_INVALID", statusCode: 422, isBusinessError: true }); };
+      const invalid = await initAudio("audio/webm", 513);
+      const invalidDone = await completeAudio(invalid, 513);
+      expect(invalidDone.statusCode).toBe(422);
+      expect(invalidDone.json().error.code).toBe("EVIDENCE_FILE_INVALID");
+      expect(await attachmentStatus(invalid.attachmentId)).toBe("failed");
+      const failedRow = (await pool.query("SELECT verification_locked_by,verification_lease_expires_at FROM question_evidence_attachments WHERE id=$1", [invalid.attachmentId])).rows[0];
+      expect(failedRow.verification_locked_by).toBeNull();
+      expect(failedRow.verification_lease_expires_at).toBeNull();
     } finally {
       storage.verifyObject = originalVerifyObject;
-      storage.readObject = originalReadObject;
     }
     await app.close();
   });

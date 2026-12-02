@@ -48,7 +48,8 @@ export function buildApp({ config, pool, providers, storage, staticDirs, logger 
   app.addHook("onRequest", (request, _reply, done) => { request.requestStartAt = performance.now(); done(); });
   app.addHook("onResponse", (request, reply, done) => {
     const started = Number(request.requestStartAt || performance.now());
-    metrics.requestEnd(started, reply.statusCode, request.routeOptions?.url || request.url);
+    // 未匹配路由一律归入固定标签：原始 request.url 会让任意 404 路径变成高基数 label（OOM DoS）。
+    metrics.requestEnd(started, reply.statusCode, request.routeOptions?.url || "__unmatched__");
     done();
   });
   app.setErrorHandler((error, request, reply) => {
@@ -57,13 +58,26 @@ export function buildApp({ config, pool, providers, storage, staticDirs, logger 
       const issues = error.issues.map((issue) => ({ path: issue.path.join(".") || "(root)", message: issue.message }));
       return reply.code(422).send(errorBody("VALIDATION_FAILED", issues[0]?.message || "提交内容不符合要求", request.id, { issues }));
     }
-    if (error?.statusCode) {
+    // 只有显式标记的业务错误才透传 code/message（含 retryable/requiresNewToken/Retry-After）；
+    // 第三方库/内部错误一律脱敏，避免 SQL/桶名/密钥片段泄露给客户端。
+    if (error?.isBusinessError === true) {
       if (error.retryable) reply.header("Retry-After", "1");
-      return reply.code(error.statusCode).send(errorBody(error.code || "REQUEST_FAILED", error.message, request.id, { retryable: Boolean(error.retryable), requiresNewToken: Boolean(error.requiresNewToken) }));
+      return reply.code(error.statusCode || 500).send(errorBody(error.code || "REQUEST_FAILED", error.message, request.id, { retryable: Boolean(error.retryable), requiresNewToken: Boolean(error.requiresNewToken) }));
+    }
+    // Fastify 框架自身 4xx（请求体过大 413、不支持的媒体类型 415、JSON 解析失败等）：
+    // 框架文案无敏感信息，保持状态码与 code，避免破坏既有客户端行为。
+    if (typeof error?.code === "string" && error.code.startsWith("FST_") && error.statusCode >= 400 && error.statusCode < 500) {
+      return reply.code(error.statusCode).send(errorBody(error.code, error.message, request.id, { retryable: false, requiresNewToken: false }));
     }
     if (error?.code === "AUTH_BUSY") return reply.header("Retry-After", "1").code(503).send(errorBody("AUTH_BUSY", "服务繁忙，请稍后重试", request.id, { retryable: true }));
     if (["DATABASE_BUSY", "40001", "40P01", "55P03", "ETIMEDOUT"].includes(error?.code) || /timeout exceeded when trying to connect|connection timeout/i.test(error?.message || "")) return reply.header("Retry-After", "1").code(503).send(errorBody("DATABASE_BUSY", "服务繁忙，请稍后重试", request.id, { retryable: true }));
     request.log.error({ err: error, requestId: request.id }, "request failed");
+    // 带 statusCode 的第三方错误：5xx 统一 503，4xx 保留状态码，但只回通用码/文案。
+    if (error?.statusCode) {
+      const statusCode = Number(error.statusCode) >= 500 ? 503 : error.statusCode;
+      return reply.code(statusCode).send(errorBody("UPSTREAM_ERROR", "服务暂时不可用，请稍后重试", request.id, { retryable: statusCode >= 500 }));
+    }
+    // 未预期异常（无 statusCode）：完全保持基线行为，仅记录并回通用 500。
     return reply.code(500).send(errorBody("INTERNAL_ERROR", "服务暂时不可用，请稍后重试", request.id, { retryable: true }));
   });
   // 健康检查：/health/live 与 /health/ready 为规范路径；/live、/ready 为兼容别名。
