@@ -1,12 +1,14 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Bar, BarChart, CartesianGrid, LabelList, Legend, Line, LineChart, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { DownloadSimple, Funnel } from "@phosphor-icons/react";
 import { ADMIN_LIST_SCHEMAS, API, DashboardStatsSchema, ExportRowSchema, RegionRowSchema, listSchema } from "../../../../packages/contracts/index.js";
 import { request } from "../api/client.js";
+import { useAdminAuth } from "../auth/AdminAuth.jsx";
 import { PageHeader } from "../components/BusinessUI.jsx";
 import SearchSelect from "../components/SearchSelect.jsx";
 import { navigate } from "../router.jsx";
 import { adminPaths } from "../routes.js";
+import { safeHttpUrl } from "../utils/safeUrl.js";
 import "../styles/dashboard.css";
 
 // 数据看板：点查询模式（筛选后点「查询」再渲染），与 Submissions 的 query()/reset() 同一交互模式。
@@ -50,6 +52,7 @@ function Pager({ total, page, onPage }) {
 }
 
 export function Dashboard({ setToast }) {
+  const { expire } = useAdminAuth();
   const [filters, setFilters] = useState(emptyFilters);
   const [applied, setApplied] = useState(() => emptyFilters());
   const [result, setResult] = useState(null);
@@ -60,6 +63,12 @@ export function Dashboard({ setToast }) {
   const [regions, setRegions] = useState([]);
   const [stores, setStores] = useState([]);
   const [exportState, setExportState] = useState({ pending: false, jobId: null, status: "", downloadUrl: null });
+  // 查询与导出各自持有请求序号 + 在途控制器：旧响应不得覆盖新结果，卸载后不得再 setState。
+  const querySeqRef = useRef(0);
+  const queryAbortRef = useRef(null);
+  const exportSeqRef = useRef(0);
+  const exportAbortRef = useRef(null);
+  useEffect(() => () => { queryAbortRef.current?.abort(); exportAbortRef.current?.abort(); }, []);
 
   const patch = (key, value) => setFilters((current) => ({ ...current, [key]: value }));
   const cities = regions.filter((region) => Number(region.level) === 2);
@@ -71,33 +80,58 @@ export function Dashboard({ setToast }) {
     return params;
   };
   const query = async (source = filters) => {
+    const seq = querySeqRef.current + 1;
+    querySeqRef.current = seq;
+    queryAbortRef.current?.abort();
+    const controller = new AbortController();
+    queryAbortRef.current = controller;
     setQuerying(true);
     setError("");
     try {
-      const data = await request(`${API.admin.dashboardStats}?${buildParams(source)}`, { schema: DashboardStatsSchema });
+      const data = await request(`${API.admin.dashboardStats}?${buildParams(source)}`, { schema: DashboardStatsSchema, signal: controller.signal });
+      if (controller.signal.aborted || seq !== querySeqRef.current) return;
       setResult(data);
       setApplied(source);
-    } catch (queryError) { setError(queryError.message); }
-    finally { setQuerying(false); }
+    } catch (queryError) {
+      if (controller.signal.aborted || seq !== querySeqRef.current) return;
+      if (queryError.kind === "session") { expire(); return; }
+      setError(queryError.message);
+    } finally {
+      if (!controller.signal.aborted && seq === querySeqRef.current) setQuerying(false);
+    }
   };
   const reset = () => { const fresh = emptyFilters(); setFilters(fresh); query(fresh); };
 
   const exportStats = async () => {
     if (exportState.pending) return;
+    const seq = exportSeqRef.current + 1;
+    exportSeqRef.current = seq;
+    exportAbortRef.current?.abort();
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
+    const current = () => !controller.signal.aborted && seq === exportSeqRef.current;
     setExportState({ pending: true, jobId: null, status: "正在创建导出任务…", downloadUrl: null });
     try {
       const source = applied;
       const dashboardFilters = { from: source.from, to: source.to };
       for (const key of ["brandId", "cityRegionId", "regionId", "storeId"]) if (source[key]) dashboardFilters[key] = source[key];
-      const created = await request(API.admin.exports, { method: "POST", body: { kind: "dashboard", dashboardFilters } });
+      const created = await request(API.admin.exports, { method: "POST", body: { kind: "dashboard", dashboardFilters }, signal: controller.signal });
+      if (!current()) return;
       setExportState({ pending: true, jobId: created.id, status: "生成中…", downloadUrl: null });
       for (let attempt = 0; attempt < 30; attempt += 1) {
         await sleep(2000);
-        const job = await request(API.admin.export(created.id), { schema: ExportRowSchema });
+        if (!current()) return;
+        const job = await request(API.admin.export(created.id), { schema: ExportRowSchema, signal: controller.signal });
+        if (!current()) return;
         if (job.status === "succeeded" && job.downloadUrl) {
-          setExportState({ pending: false, jobId: created.id, status: "已生成", downloadUrl: job.downloadUrl });
-          setToast("统计表已生成，已开始下载");
-          window.open(job.downloadUrl, "_blank", "noopener");
+          const downloadUrl = safeHttpUrl(job.downloadUrl);
+          setExportState({ pending: false, jobId: created.id, status: "已生成", downloadUrl });
+          if (downloadUrl) {
+            setToast("统计表已生成，已开始下载");
+            window.open(downloadUrl, "_blank", "noopener,noreferrer");
+          } else {
+            setToast("导出已完成，但下载链接不可用，请稍后重试", "error");
+          }
           return;
         }
         if (job.status === "failed" || job.status === "expired") {
@@ -109,22 +143,38 @@ export function Dashboard({ setToast }) {
       setExportState({ pending: false, jobId: created.id, status: "仍在生成，可点击「刷新导出状态」重试", downloadUrl: null });
       setToast("导出任务仍在处理，请稍后点击「刷新导出状态」", "error");
     } catch (exportError) {
+      if (!current()) return;
       setExportState({ pending: false, jobId: null, status: "", downloadUrl: null });
+      if (exportError.kind === "session") { expire(); return; }
       setToast(exportError.message, "error");
     }
   };
   const recheckExport = async () => {
     if (!exportState.jobId || exportState.pending) return;
-    setExportState((current) => ({ ...current, pending: true }));
+    const seq = exportSeqRef.current + 1;
+    exportSeqRef.current = seq;
+    exportAbortRef.current?.abort();
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
+    const current = () => !controller.signal.aborted && seq === exportSeqRef.current;
+    setExportState((currentState) => ({ ...currentState, pending: true }));
     try {
-      const job = await request(API.admin.export(exportState.jobId), { schema: ExportRowSchema });
+      const job = await request(API.admin.export(exportState.jobId), { schema: ExportRowSchema, signal: controller.signal });
+      if (!current()) return;
       if (job.status === "succeeded" && job.downloadUrl) {
-        setExportState({ pending: false, jobId: exportState.jobId, status: "已生成", downloadUrl: job.downloadUrl });
-        window.open(job.downloadUrl, "_blank", "noopener");
+        const downloadUrl = safeHttpUrl(job.downloadUrl);
+        setExportState({ pending: false, jobId: exportState.jobId, status: "已生成", downloadUrl });
+        if (downloadUrl) window.open(downloadUrl, "_blank", "noopener,noreferrer");
+        else setToast("导出已完成，但下载链接不可用，请稍后重试", "error");
         return;
       }
       setExportState({ pending: false, jobId: exportState.jobId, status: job.status === "failed" ? "导出失败" : "仍在生成，请稍后再试", downloadUrl: null });
-    } catch (recheckError) { setToast(recheckError.message, "error"); setExportState((current) => ({ ...current, pending: false })); }
+    } catch (recheckError) {
+      if (!current()) return;
+      if (recheckError.kind === "session") { expire(); setExportState((currentState) => ({ ...currentState, pending: false })); return; }
+      setToast(recheckError.message, "error");
+      setExportState((currentState) => ({ ...currentState, pending: false }));
+    }
   };
 
   useEffect(() => {
@@ -138,6 +188,8 @@ export function Dashboard({ setToast }) {
       setBrands(brandList.status === "fulfilled" ? brandList.value.items : []);
       setRegions(regionList.status === "fulfilled" ? regionList.value.items.filter((region) => region.active && Number(region.level) >= 2) : []);
       setStores(storeList.status === "fulfilled" ? storeList.value.items : []);
+      // 筛选选项加载期间会话过期：同样唤起重登遮罩（重登后按当前路由恢复）。
+      if ([brandList, regionList, storeList].some((result) => result.status === "rejected" && result.reason?.kind === "session")) expire();
     });
     return () => { active = false; };
   }, []);
@@ -147,7 +199,7 @@ export function Dashboard({ setToast }) {
   const categories = result?.categories || [];
   const storeRows = useMemo(() => (result?.stores || []).map((row) => ({ storeId: row.storeId, name: row.storeName, overall: row.overall, submissions: row.submissions, ...Object.fromEntries(row.monthly.map((point) => [point.month, point.score])) })), [result]);
   const storeSort = useSorted(storeRows, "overall");
-  const chartRows = useMemo(() => storeSort.sorted.map((row) => ({ name: row.storeName, overall: row.overall, ...Object.fromEntries(months.map((month) => [month, row[month]])) })), [storeSort.sorted, months]);
+  const chartRows = useMemo(() => storeSort.sorted.map((row) => ({ name: row.name, overall: row.overall, ...Object.fromEntries(months.map((month) => [month, row[month]])) })), [storeSort.sorted, months]);
   const overallAverage = useMemo(() => {
     const scored = result?.stores?.filter((row) => row.submissions > 0) || [];
     return scored.length ? Math.round((scored.reduce((sum, row) => sum + row.overall, 0) / scored.length) * 100) / 100 : 0;
@@ -160,10 +212,11 @@ export function Dashboard({ setToast }) {
   const questionRows = useMemo(() => (result?.questions || []).map((row) => ({ key: row.key, number: row.number, text: row.text, overallRate: row.overallRate, delta: row.delta, ...Object.fromEntries(row.monthly.map((point) => [point.month, point.rate])) })), [result]);
   const questionSort = useSorted(questionRows, "overallRate", "asc");
   const axisProps = { interval: 0, angle: -32, textAnchor: "end", height: 72, tick: { fontSize: 11 } };
+  const safeDownloadUrl = safeHttpUrl(exportState.downloadUrl);
 
   return <><PageHeader eyebrow="数据看板" title="数据看板" description="按提交时间统计已提交问卷的得分、门店与考核点表现；导出为 Excel 统计表。" action={
     <div className="table-actions">
-      {exportState.downloadUrl && <a className="admin-secondary download-link" href={exportState.downloadUrl} target="_blank" rel="noopener">查看下载</a>}
+      {safeDownloadUrl && <a className="admin-secondary download-link" href={safeDownloadUrl} target="_blank" rel="noopener noreferrer">查看下载</a>}
       {/* 轮询超时后任务可能已完成：提供手动复查入口，复用 recheckExport 查询任务状态 */}
       {exportState.jobId && !exportState.pending && !exportState.downloadUrl && <button className="admin-secondary" onClick={recheckExport}>刷新导出状态</button>}
       <button className="admin-secondary" disabled={exportState.pending || !result} onClick={exportStats}><DownloadSimple size={16} /> 导出 Excel{exportState.status ? `（${exportState.status}）` : ""}</button>

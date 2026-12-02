@@ -64,14 +64,14 @@
         <textarea class="highlight-textarea" data-id="{{item.id}}" value="{{item.text}}" adjust-position="{{true}}" cursor-spacing="40" maxlength="-1" bindinput="inputHighlight" placeholder="描述这条闪光点（文字和照片都可留空）" aria-label="闪光点 {{entryIndex + 1}} 描述" />
         <view class="highlight-photos">
           <view wx:for="{{item.photos}}" wx:for-item="photo" wx:key="id" class="highlight-tile-wrap">
-            <button class="highlight-tile" data-url="{{photo.previewUrl}}" bindtap="previewReceipt" aria-label="查看闪光点 {{entryIndex + 1}} 的照片">
+            <button class="highlight-tile" data-id="{{item.id}}" data-url="{{photo.previewUrl}}" bindtap="previewHighlight" aria-label="查看闪光点 {{entryIndex + 1}} 的照片">
               <image wx:if="{{photo.previewUrl}}" src="{{photo.previewUrl}}" mode="aspectFill" />
               <view wx:else class="highlight-placeholder">处理中</view>
             </button>
             <button class="highlight-tile__remove" data-id="{{item.id}}" data-photo-id="{{photo.id}}" disabled="{{highlightBusy}}" bindtap="deleteHighlightPhotoItem" aria-label="删除闪光点 {{entryIndex + 1}} 的这张照片">×</button>
           </view>
           <view wx:for="{{item.pending}}" wx:for-item="pending" wx:key="clientFileId" class="highlight-tile-wrap">
-            <button class="highlight-tile" data-url="{{pending.localPath}}" bindtap="previewReceipt" aria-label="查看待上传闪光点照片">
+            <button class="highlight-tile" data-id="{{item.id}}" data-url="{{pending.localPath}}" bindtap="previewHighlight" aria-label="查看待上传闪光点照片">
               <image src="{{pending.localPath}}" mode="aspectFill" />
             </button>
             <view wx:if="{{pending.status === 'uploading' || pending.status === 'confirming'}}" class="highlight-progress"><view style="width: {{pending.progressPercent}}%;"></view></view>

@@ -65,6 +65,9 @@ export function SurveyPage({ routeCategory = "" }) {
   const unloadedRef = useRef(false);
   // 草稿同步时序（T3）：尚未补发到服务端的 scored 题；补发成功前草稿不得整体置已同步。
   const pendingResyncRef = useRef(new Set());
+  // 保存串行队列（F6）：连点两题时后一题的请求必须等前一题返回并推进 revision 后再发，
+  // 且 revision 在队列任务执行时读取（入队时捕获会带旧 revision 触发 409）。
+  const scoreQueueRef = useRef(Promise.resolve());
   // load 进行中互斥：online 恢复/初始加载/手点重试并发时防同题双发。
   const loadInProgressRef = useRef(false);
   const loadRef = useRef(null);
@@ -141,7 +144,12 @@ export function SurveyPage({ routeCategory = "" }) {
         setSyncMessage("内容已更新，请刷新后重试");
         return;
       }
-      saveDraft(nextMeta, { answers: nextAnswers, dishes, highlight, suggestion });
+      // 同步草稿：保留第二步写入的闪光点与待恢复小票清单——revision 前进时 getDraft 返回
+      // 空骨架，整份覆盖会把 receiptRecovery/highlights 静默清空（刷新后无法恢复待传项）。
+      const nextDraft = { answers: nextAnswers, dishes, highlight, suggestion };
+      if (rawLocal?.receiptRecovery) nextDraft.receiptRecovery = rawLocal.receiptRecovery;
+      if (Array.isArray(rawLocal?.highlights)) nextDraft.highlights = rawLocal.highlights;
+      saveDraft(nextMeta, nextDraft);
       // T3：补发成功前不得标记已同步——仍有待补发题时草稿保持 synced:false（刷新后可续补）。
       pendingResyncRef.current = new Set(merged.pendingResync);
       if (merged.pendingResync.length === 0) {
@@ -373,6 +381,8 @@ export function SurveyPage({ routeCategory = "" }) {
   };
 
   // 得分作答（R37 乐观更新；R38 当前答案 unscored 时点「得分」改走编辑会话）。
+  // 连点防护（F6）：保存任务入串行队列，后一题等前一题返回并推进 revision 后再发；
+  // 单题失败只回滚该题（以最新在屏答案为基准，绝不用入队快照覆盖期间的其他点击）。
   const score = async (questionId) => {
     const current = latestRef.current.answers[questionId];
     if (current?.answer === "unscored") {
@@ -384,28 +394,37 @@ export function SurveyPage({ routeCategory = "" }) {
     putAnswers(nextAnswers);
     setSyncMessage("正在保存…");
     saveDraft(routeMetaRef.current, { answers: nextAnswers }); // 本地先行（R37）
-    try {
-      const result = await saveAnswer(routeMetaRef.current.attemptId, questionId, { answer: "scored", revision: routeMetaRef.current.revision });
-      if (unloadedRef.current) return;
-      routeMetaRef.current = { ...routeMetaRef.current, revision: result.revision };
-      if (pendingResyncRef.current.size === 0) {
-        markDraftSynced(routeMetaRef.current, result.revision); // 无遗留待补发题才整体置已同步
-      } else {
-        advanceDraftRevision(routeMetaRef.current, result.revision); // 有遗留：仅推进已知 revision
+    const task = scoreQueueRef.current.then(async () => {
+      try {
+        const result = await saveAnswer(routeMetaRef.current.attemptId, questionId, { answer: "scored", revision: routeMetaRef.current.revision });
+        if (unloadedRef.current) return;
+        routeMetaRef.current = { ...routeMetaRef.current, revision: result.revision };
+        if (pendingResyncRef.current.size === 0) {
+          markDraftSynced(routeMetaRef.current, result.revision); // 无遗留待补发题才整体置已同步
+        } else {
+          advanceDraftRevision(routeMetaRef.current, result.revision); // 有遗留：仅推进已知 revision
+        }
+        setMeta(routeMetaRef.current);
+        setSyncMessage("已保存");
+      } catch (saveError) {
+        if (unloadedRef.current) return;
+        if (saveError?.kind === "session") {
+          toast(saveError.message);
+          redirectToLogin();
+          return;
+        }
+        pendingResyncRef.current.add(questionId); // 保存失败：本地草稿仍存该题，留在待补发集合
+        // 失败仅回滚目标题：以最新在屏答案为基准，避免入队快照覆盖期间点击的其他题。
+        const reverted = { ...latestRef.current.answers };
+        if (previous) reverted[questionId] = previous;
+        else delete reverted[questionId];
+        putAnswers(reverted);
+        setSyncMessage("保存失败，请重试");
+        toast(saveError?.message || "保存失败，请重试");
       }
-      setMeta(routeMetaRef.current);
-      setSyncMessage("已保存");
-    } catch (saveError) {
-      if (unloadedRef.current) return;
-      pendingResyncRef.current.add(questionId); // 保存失败：本地草稿仍存该题，留在待补发集合
-      // 失败回滚到点击前的旧答案（无旧答案则删除该键）。
-      const reverted = { ...nextAnswers };
-      if (previous) reverted[questionId] = previous;
-      else delete reverted[questionId];
-      putAnswers(reverted);
-      setSyncMessage("保存失败，请重试");
-      toast(saveError?.message || "保存失败，请重试");
-    }
+    });
+    scoreQueueRef.current = task;
+    return task;
   };
 
   // 返回任务详情（问卷的规范父页）：上一条应用内历史确为同任务详情才原生后退（不产生

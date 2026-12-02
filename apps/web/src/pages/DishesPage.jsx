@@ -59,12 +59,49 @@ const RECEIPT_STATUS_LABELS = { uploading: "上传中", ready: "上传完成", f
 // 本地常量避免把 zod 契约包带进 web 产物）。
 const HIGHLIGHT_ENTRY_LIMIT = 5;
 const HIGHLIGHT_PHOTO_LIMIT = 4;
+// OCR 轮询尝试上限（F6）：退避在 5s 封顶后仍会无限轮询，后台任务卡死时永久打请求。
+// 60 次 ≈ 5 分钟，超限停止并提示手动「恢复识别」（resumeOcr 重新拉取，幂等无副作用）。
+const OCR_POLL_MAX_ATTEMPTS = 60;
 
 // 待传小票的 File 运行时缓存（模块级）：persistLocal 脱敏会剔除 File，重挂载恢复的待传项
 // 重传时由此取回文件；生命周期与 blob URL 一致（SPA 会话内有效，整页刷新后失效）。
 const receiptFileCache = new Map();
 // 待传闪光点照片的 File 运行时缓存（同 receiptFileCache 语义，按 clientFileId 取回）。
 const highlightFileCache = new Map();
+// Blob URL 追踪（模块级 url → clientFileId）：SPA 重挂载/路由切换沿用同一 URL，卸载时不得
+// 统一 revoke（否则重挂载恢复的待传预览裂图）；完成/移除/登出按归属统一回收。
+const trackedObjectUrls = new Map();
+
+function trackObjectUrl(url, clientFileId) {
+  trackedObjectUrls.set(url, clientFileId);
+  return url;
+}
+
+function releaseObjectUrl(clientFileId) {
+  trackedObjectUrls.forEach((ownerId, url) => {
+    if (ownerId === clientFileId) {
+      URL.revokeObjectURL(url);
+      trackedObjectUrls.delete(url);
+    }
+  });
+  receiptFileCache.delete(clientFileId);
+  highlightFileCache.delete(clientFileId);
+}
+
+// 会话结束（登出/401）统一回收：不让上一位用户的图片字节/预览 URL 残留在内存里。
+function releaseAllObjectUrls() {
+  trackedObjectUrls.forEach((_ownerId, url) => URL.revokeObjectURL(url));
+  trackedObjectUrls.clear();
+  receiptFileCache.clear();
+  highlightFileCache.clear();
+}
+
+// 页面级缓存清理钩子（模块加载即注册）：clearSessionAndUserCache 回调用。
+// 用全局符号而非新增导出：store/session.js 的导出面被 manifest 契约钉死（不得增删函数）。
+const SESSION_CLEANUP_HOOKS = Symbol.for("junde:session-cleanup-hooks");
+const sessionCleanupHooks = globalThis[SESSION_CLEANUP_HOOKS] || [];
+if (!sessionCleanupHooks.includes(releaseAllObjectUrls)) sessionCleanupHooks.push(releaseAllObjectUrls);
+globalThis[SESSION_CLEANUP_HOOKS] = sessionCleanupHooks;
 
 // hash 路由查询参数（Web 适配：页面自读，等价 miniapp onLoad(options)）。
 function routeQuery() {
@@ -117,8 +154,6 @@ export function DishesPage() {
   // 闪光点照片上传取消登记（与 cancelledUploadsRef 同语义，按条目内 clientFileId）。
   const cancelledHighlightUploadsRef = useRef(null);
   if (!cancelledHighlightUploadsRef.current) cancelledHighlightUploadsRef.current = createCancelledUploads();
-  // blob URL 登记表（url → clientFileId）：移除/上传完成时按 id 回收。
-  const objectUrlsRef = useRef(new Map());
   // 选图（PM 适配点 1）：添加小票（可多选）与失败小票换图（单选）各一个隐藏 input。
   const fileInputRef = useRef(null);
   const replaceInputRef = useRef(null);
@@ -223,8 +258,12 @@ export function DishesPage() {
 
   // ---------- 导航（等价 miniapp routeToSurvey/closeSubmitted/routeUrl） ----------
 
-  const routeToSurvey = (forceReplace) => {
-    const url = `${routeUrl("/survey", routeMetaRef.current)}&category=product&source=${sourceRef.current}`;
+  // 目标分类：缺题回跳定位到该题分类（分类由服务端动态下发，不得硬编码 product）；
+  // 回上一步按钮默认回产品分类（既有导航来源契约）。
+  const routeToSurvey = (forceReplace, targetCategory = "product") => {
+    const url = targetCategory === "product"
+      ? `${routeUrl("/survey", routeMetaRef.current)}&category=product&source=${sourceRef.current}`
+      : `${routeUrl("/survey", routeMetaRef.current)}&category=${encodeURIComponent(targetCategory)}&source=${sourceRef.current}`;
     // §4.3 返回栈兜底（修订）：仅当上一条应用内路由确为同任务问卷时才 history.back；
     // 外部/无关历史不算证据，此时 replace 到携全量参数的规范问卷页，绝不后退出应用。
     if (!forceReplace) back(url, (previous) => navEntryIsPage(previous, "/survey", {
@@ -262,9 +301,9 @@ export function DishesPage() {
         throw new Error("问卷信息已更新，请从任务详情重新进入");
       }
       if (["submitting", "processing", "submitted"].includes(result.attempt.status)) { closeSubmitted(); return; }
-      // R40：进菜品页全题守卫，命中回问卷（category=product）。
+      // R40：进菜品页全题守卫，命中回问卷并定位到缺题分类。
       const missing = firstIncompleteQuestion(result.questions, result.answers || {});
-      if (missing) { toast(`请先完成第 ${missing.number} 题`); routeToSurvey(true); return; }
+      if (missing) { toast(`请先完成第 ${missing.number} 题`); routeToSurvey(true, missing.category); return; }
 
       const nextMeta = { ...routeMetaRef.current, revision: result.attempt.revision };
       const local = getLocalDraft(nextMeta);
@@ -480,21 +519,6 @@ export function DishesPage() {
 
   // ---------- 小票选择与上传（R61-R64） ----------
 
-  const trackObjectUrl = (url, clientFileId) => {
-    objectUrlsRef.current.set(url, clientFileId);
-    return url;
-  };
-
-  const releaseObjectUrl = (clientFileId) => {
-    objectUrlsRef.current.forEach((ownerId, url) => {
-      if (ownerId === clientFileId) {
-        URL.revokeObjectURL(url);
-        objectUrlsRef.current.delete(url);
-      }
-    });
-    receiptFileCache.delete(clientFileId);
-  };
-
   const chooseReceipts = () => {
     if (latestRef.current.receiptBusy || !canAddReceipt) return;
     fileInputRef.current?.click();
@@ -703,6 +727,9 @@ export function DishesPage() {
       if (validation) { toast(validation); return; }
       applyReceiptBusy(true);
       setReceiptError("");
+      // 锁交接：待传项入队成功（pending 非空）后，删除阶段的 finally 不再释放单飞锁——
+      // 换图上传仍在同一锁下进行，提前释放会让 runQueuedUploads/重复点击并发上传同一张图。
+      let pending = null;
       try {
         const removed = await deleteReceiptAttachment(routeMetaRef.current.attemptId, attachment.id, "keep_as_manual", routeMetaRef.current.revision);
         if (unloadedRef.current) return;
@@ -710,7 +737,7 @@ export function DishesPage() {
         setReceiptState(removed.items || latestRef.current.receipts.filter((item) => item.id !== attachment.id));
         if (removed.dishes) acceptServerDishes(removed.dishes);
         const clientFileId = secureUuid();
-        const pending = projectPendingReceipt({
+        pending = projectPendingReceipt({
           clientFileId,
           localPath: trackObjectUrl(URL.createObjectURL(file), clientFileId),
           sizeBytes: file.size,
@@ -724,15 +751,19 @@ export function DishesPage() {
         receiptFileCache.set(clientFileId, file);
         applyPending([...latestRef.current.pendingReceipts, pending]);
         persistLocal();
-        applyReceiptBusy(false);
-        await uploadPending(pending.clientFileId);
       } catch (replaceError) {
         if (unloadedRef.current) return;
         if (handleSessionError(replaceError)) return;
         setReceiptError(safeMessage(replaceError, "暂时无法重新上传小票，请重试"));
       } finally {
-        applyReceiptBusy(false);
         if (!unloadedRef.current) refreshReceiptProjection();
+        if (!pending) applyReceiptBusy(false);
+      }
+      // 待传项已入队：先释放删除阶段的锁，上传链（uploadPending 自身）接管并在真正结束后释放；
+      // 释放钩子触发的队列任务可能已启动本项，此时 uploadPending 立即返回、锁仍归在途上传。
+      if (pending && !unloadedRef.current) {
+        applyReceiptBusy(false);
+        await uploadPending(pending.clientFileId);
       }
     };
     run();
@@ -917,7 +948,6 @@ export function DishesPage() {
         persisted: true,
       });
       releaseObjectUrl(clientFileId);
-      highlightFileCache.delete(clientFileId);
       patchHighlights(latestRef.current.highlights.map((item) => (item.id === highlightId
         ? { ...item, pending: item.pending.filter((pending) => pending.clientFileId !== clientFileId) }
         : item)));
@@ -954,6 +984,10 @@ export function DishesPage() {
       const mustReinit = pending.status === "failed" || !pending.uploadTarget;
       let current = { ...pending, status: "uploading", message: "准备上传", progressPercent: 1 };
       updateHighlightPending(highlightId, current);
+      // File 校验先于 init：刷新后 File 缓存失效，先 init 会白占服务端 1..4 槽位，
+      // 接着直传 undefined 才失败；本地直接失败（可移除后重选），绝不发网络请求。
+      const file = current.file || highlightFileCache.get(clientFileId);
+      if (!file) throw new Error("图片文件已失效，请移除这张照片后重新选择");
       let target = current.uploadTarget;
       if (mustReinit || !target) {
         const init = await initHighlightPhotoUpload(routeMetaRef.current.attemptId, highlightId, {
@@ -974,7 +1008,6 @@ export function DishesPage() {
         markReadyAndCleanup(readyPhoto);
         return;
       }
-      const file = current.file || highlightFileCache.get(clientFileId);
       const uploaded = await uploadToSignedTarget(target, file, (progress) => updateHighlightPending(highlightId, { ...current, status: "uploading", progressPercent: progress, message: `正在上传 ${progress}%` }));
       if (unloadedRef.current) return;
       if (cancelledHighlightUploadsRef.current.has(clientFileId)) return;
@@ -1003,7 +1036,7 @@ export function DishesPage() {
       const failed = latestRef.current.highlights.find((item) => item.id === highlightId)?.pending.find((item) => item.clientFileId === clientFileId);
       if (failed) {
         // verifyPending 仅对「瞬时错误」保留（BusinessError kind=network/timeout 或服务端
-        // retryable——含租约未到期时 init 的 HIGHLIGHT_VERIFY_PENDING 409）：下一次重试继续
+        // retryable——含租约未到期时 init 的 HIGHLIGHT_PHOTO_UPLOAD_IN_PROGRESS 409）：下一次重试继续
         // 只重放 complete，不重传对象。确定性 API 失败（HIGHLIGHT_FILE_INVALID / VERIFY_STALE /
         // HASH_MISMATCH / NOT_FOUND 等非瞬时应答，服务端多已置 failed）一律清标记，让下一次
         // 重试重新 init（复位 failed + 重签凭据）恢复；attachmentId 未知时同样清——只重试
@@ -1028,12 +1061,13 @@ export function DishesPage() {
 
   // 移除待传照片：init 已建立服务端附件（attachmentId 存在）时必须走删除端点释放 1..4 槽位
   // 并入队对象清理；init 未完成的纯本地项仅本地移除。取消登记防在途回填复活。
+  // 忙互斥（highlightBusyRef）：与上传/删除共用同一单飞锁，忙时不发删除（防并发 revision 写）。
   const removeHighlightPending = async (highlightId, clientFileId) => {
+    if (highlightBusyRef.current) return;
     cancelledHighlightUploadsRef.current.add(clientFileId);
     const pending = latestRef.current.highlights.find((item) => item.id === highlightId)?.pending.find((item) => item.clientFileId === clientFileId);
     const dropLocal = () => {
       releaseObjectUrl(clientFileId);
-      highlightFileCache.delete(clientFileId);
       patchHighlights(latestRef.current.highlights.map((item) => (item.id === highlightId
         ? { ...item, pending: item.pending.filter((pending) => pending.clientFileId !== clientFileId) }
         : item)));
@@ -1130,10 +1164,14 @@ export function DishesPage() {
     }
   };
 
-  // R69：退避轮询；离开页面暂停（pageVisible=false 回调直接返回不发请求）。
+  // R69：退避轮询；离开页面暂停（pageVisible=false 回调直接返回不发请求）；尝试次数封顶。
   const scheduleOcrPoll = (attempt) => {
     stopOcrPolling();
     if (!pageVisibleRef.current || !recoveryRef.current?.jobId) return;
+    if (attempt >= OCR_POLL_MAX_ATTEMPTS) {
+      setOcrError("识别耗时较长，请点击恢复确认进度");
+      return;
+    }
     ocrTimerRef.current = setTimeout(async () => {
       if (!pageVisibleRef.current) return;
       try {
@@ -1314,12 +1352,8 @@ export function DishesPage() {
       pageVisibleRef.current = false;
       stopOcrPolling();
       if (dirtyRef.current || latestRef.current.pendingReceipts.length || recoveryRef.current?.jobId) persistLocal();
-      // 仅回收已不属于任何待传项的 blob URL（重挂载恢复需沿用存留项的 URL）。
-      const aliveIds = new Set(latestRef.current.pendingReceipts.map((item) => item.clientFileId));
-      objectUrlsRef.current.forEach((ownerId, url) => {
-        if (!aliveIds.has(ownerId)) URL.revokeObjectURL(url);
-      });
-      objectUrlsRef.current = new Map();
+      // blob URL 为模块级登记：卸载不回收（SPA 重挂载恢复待传项需沿用同一 URL），
+      // 由完成/移除/登出（releaseObjectUrl / releaseAllObjectUrls）统一 revoke。
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);

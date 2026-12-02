@@ -22,6 +22,7 @@ import { CampaignCleanupDialog } from "../components/CampaignCleanupDialog.jsx";
 import MoreMenu from "../components/MoreMenu.jsx";
 import SearchSelect from "../components/SearchSelect.jsx";
 import { TencentStoreMap } from "../components/TencentStoreMap.jsx";
+import { safeHttpUrl } from "../utils/safeUrl.js";
 import { Dashboard } from "./Dashboard.jsx";
 
 // 菜单按权限显隐（session.user.permissions 为用户全部角色的权限并集）：
@@ -122,13 +123,16 @@ export function AdminWorkbench() {
   // 重试安全性：仅对「单请求动作」（path/method 形态，401/安全码均发生在写入前）或显式声明
   // 检查点安全（retryableExecute，execute 内部只续跑未完成步骤）的复合动作提供原位重试；
   // 任意复合 execute 盲目重跑可能带旧 revision 重放已完成的第一段写入，一律只给「返回修改」。
-  const run = useCallback(({ title, description, danger = false, path, method = "POST", body, execute, success, onSuccess, retryableExecute = false }) => {
+  const run = useCallback(({ title, description, danger = false, path, method = "POST", body, beforeSend, execute, success, onSuccess, retryableExecute = false }) => {
     const canRetry = Boolean(path) || Boolean(retryableExecute);
     const action = async () => {
       setConfirm((current) => (current ? { ...current, pending: true, error: "", retryable: false } : current));
       try {
+        // 确认时同步预处理（如先应用筛选）：只在点「确认」后执行，弹窗取消不会触发，故无副作用；
+        // body 允许传工厂函数，可在预处理完成后按最新状态构造请求体（保持 path 形态，重试语义不变）。
+        beforeSend?.();
         if (execute) await execute();
-        else await request(path, { method, body });
+        else await request(path, { method, body: typeof body === "function" ? body() : body });
         setConfirm(null);
         notify(success);
         refresh();
@@ -212,7 +216,7 @@ export function AdminWorkbench() {
       }
       return <UserEditorRoute userId={params.id} onBackForKind={(kind) => navigate(adminPaths.users(kind))} run={run} reload={refresh} setToast={notify} />;
     }
-    if (pageId === "stores") return <StoreEditorRoute storeId={screen === "store-new" ? null : params.id} onBack={() => navigate(`/admin/stores${listSearchOf("stores", query.get("list"))}`)} onCreated={(createdId) => forceNavigate(adminPaths.storeEdit(createdId, query.toString()), { replace: true })} ask={ask} notify={notify} />;
+    if (pageId === "stores") return <StoreEditorRoute storeId={screen === "store-new" ? null : params.id} onBack={() => navigate(`/admin/stores${listSearchOf("stores", query.get("list"))}`)} onCreated={(createdId) => forceNavigate(adminPaths.storeEdit(createdId, query.get("list") || ""), { replace: true })} ask={ask} notify={notify} />;
     if (pageId === "campaigns") {
       // closeWizard：from=list（列表进入/新建）关闭回列表并刷新；from=detail（详情进入）回任务详情（详情路由重查）。
       const closeWizard = (wizardId, from) => {
@@ -285,7 +289,7 @@ function usePagedRemote({ path, schema, refreshKey = 0, expire }) {
       setError(loadError.message);
       setRows([]); setNextCursor(null); setTotal(null); cursorRef.current = null;
       setLoading(false);
-      if (loadError.kind === "session") expire();
+      if (loadError.kind === "session") expire?.();
     });
     return () => controller.abort();
   }, [path, schema, refreshKey, expire]);
@@ -306,7 +310,7 @@ function usePagedRemote({ path, schema, refreshKey = 0, expire }) {
       if (result?.total != null) setTotal(result.total);
       cursorRef.current = merged.length ? merged.at(-1).id : null;
     } catch (loadError) {
-      if (loadError.kind === "session") expire();
+      if (loadError.kind === "session") expire?.();
       else setMoreError(`${loadError.message}（已保留已加载内容）`);
     } finally { setLoadingMore(false); }
   }, [schema, expire, loadingMore]);
@@ -323,7 +327,7 @@ function LoadMorePager({ rows, hasMore, loadingMore, moreError, onLoadMore, unit
 
 function Overview({ setPage }) {
   // 卡片按权限显隐自取（映射与 NAV 一致）：无权限的卡片整卡不渲染，组内全空则连组标题一起隐藏。
-  const { session } = useAdminAuth();
+  const { session, expire } = useAdminAuth();
   const permissionSet = new Set(session.user.permissions || []);
   // 数据看板：按当前角色与可见范围统计；无权限的接口对应卡片已被隐藏（请求仍会发出并被拒，忽略即可），不影响其他卡片。
   const [stats, setStats] = useState(null);
@@ -343,6 +347,8 @@ function Overview({ setPage }) {
       request(`${API.admin.submissions}?limit=100&order=desc`, { schema: PAGED_LIST_SCHEMAS.submissions }),
     ]).then(([registrations, campaigns, versions, stores, submissions]) => {
       if (!active) return;
+      // 概览统计任一请求遇到会话过期：唤起过期重登遮罩（统计失败本身按占位显示）。
+      if ([registrations, campaigns, versions, stores, submissions].some((result) => result.status === "rejected" && result.reason?.kind === "session")) expire();
       // 统计口径：仅首页 100 条的端点无法得出全量精确值——submissions 用后端 total，
       // 其余显示「N+」（nextCursor 非空表示至少还有一页）。
       const count = (result, pick) => {
@@ -496,6 +502,7 @@ function UserEditor({ mode, kind, row, onBack, run, reload, setToast }) {
 }
 
 function Stores({ query, onFiltersChange, onNew, onEdit, run, ask }) {
+  const { expire } = useAdminAuth();
   // 品牌列表不可用（如权限或服务异常）时收起品牌面板，门店列表本身不受影响。
   const [brands, setBrands] = useState(null);
   const loadBrands = useCallback(() => {
@@ -523,7 +530,7 @@ function Stores({ query, onFiltersChange, onNew, onEdit, run, ask }) {
     if (filters.brandId) params.set("brandId", filters.brandId);
     return `${API.admin.stores}?${params}`;
   }, [filters]);
-  const storesPage = usePagedRemote({ path: storesPath, schema: PAGED_LIST_SCHEMAS.stores, refreshKey: retryKey });
+  const storesPage = usePagedRemote({ path: storesPath, schema: PAGED_LIST_SCHEMAS.stores, refreshKey: retryKey, expire });
   const rows = storesPage.rows;
   const afterBrandChange = () => { loadBrands(); reloadStores(); };
   const askCreateBrand = () => ask({
@@ -875,11 +882,11 @@ function CampaignDetail({ campaign, onBack, onEdit, onAddInspector, onEditAssign
   const menuItemsOf = (row) => [
     row.status === "assigned" && { label: "编辑要求", onClick: () => onEditAssignment(row) },
     ["assigned", "in_progress"].includes(row.status) && { label: "豁免记录", onClick: () => inspectExemptions(row) },
-    row.activeExemption ? { label: "撤销豁免", onClick: () => askRevokeExemption(ask, row) } : row.status === "assigned" ? { label: "打卡豁免", onClick: () => askExemption(ask, row) } : null,
+    row.activeExemption ? { label: "撤销豁免", onClick: () => askRevokeExemption(ask, row, reload) } : row.status === "assigned" ? { label: "打卡豁免", onClick: () => askExemption(ask, row, reload) } : null,
     row.status === "draft" && { label: "删除", danger: true, onClick: () => run({ title: "删除这条未发布指派？", description: "仅当尚未建立问卷或外部引用时才能删除。", danger: true, path: API.admin.assignment(row.id), method: "DELETE", body: { revision: row.revision }, success: "未发布指派已删除", onSuccess: reload }) },
     !["draft", "submitted", "cancelled"].includes(row.status) && { label: "取消指派", danger: true, onClick: () => askReason(ask, { title: "取消这条指派？", description: "探店员将在小程序中看到取消原因。", danger: true, reasonLabel: "取消原因", confirmLabel: "确认取消", path: API.admin.cancelAssignment(row.id), body: { revision: row.revision }, success: "指派已取消", onSuccess: reload }) },
   ].filter(Boolean);
-  return <><button className="back-link" onClick={onBack}><CaretRight size={15} /> 返回任务列表</button><PageHeader eyebrow="任务详情" title={campaign.name} description={`${campaign.storeName} · ${formatTime(campaign.startsAt)} 至 ${formatTime(campaign.dueAt)}`} action={actions} /><section className="campaign-summary"><div><span>任务状态</span><strong>{toStatusLabel(campaign.status)}</strong></div><div><span>指派人数</span><strong>{assignmentRows.length} 人</strong></div><div><span>逾期任务</span><strong>{campaign.overdueCount || 0} 项</strong></div></section>{campaign.commonInstruction && <section className="panel compact-panel"><strong>共用说明</strong><p>{campaign.commonInstruction}</p></section>}<section className="panel"><div className="panel-heading"><div><h2>探店员指派表</h2></div>{campaign.status === "draft" && <button className="admin-secondary" onClick={onAddInspector}><Plus size={16} /> 添加探店员</button>}</div><div className="status-tabs" role="tablist">{filterChips.map(({ value, label, count }) => <button key={value} className={statusFilter === value ? "is-active" : ""} onClick={() => setStatusFilter(value)}>{label}<span>{count}</span></button>)}</div><div className="data-table-wrap"><table className="data-table"><thead><tr><th>探店员</th><th>任务类型</th><th>问卷版本</th><th>个人时间</th><th>状态</th><th>操作</th></tr></thead><tbody>{visibleAssignments.map((row) => { const main = mainActionOf(row); const menuItems = menuItemsOf(row); return <tr key={row.id}><td><strong>{row.inspectorName}</strong></td><td>{row.taskType === "secret" ? "暗访" : "明察"}</td><td>{row.questionnaireName}</td><td>{formatTime(row.startsAt)} 至 {formatTime(row.dueAt)}</td><td><StatusBadge>{toStatusLabel(row.status)}</StatusBadge></td><td><div className="table-actions">{main && <button onClick={main.onClick}>{main.label}</button>}<RowMenu items={menuItems} /></div></td></tr>; })}</tbody></table></div></section>{exemptionView && <ExemptionPanel state={exemptionView} onClose={() => setExemptionView(null)} onRevoke={(exemption) => askReason(ask, { title: "撤销这次打卡豁免？", description: "撤销后探店员需重新完成到店打卡。", danger: true, reasonLabel: "撤销原因", confirmLabel: "撤销豁免", path: API.admin.revokeExemption(exemptionView.assignment.id, exemption.id), body: { revision: exemption.revision }, success: "打卡豁免已撤销", onSuccess: () => inspectExemptions(exemptionView.assignment) })} />}{extendTarget && <ExtendDialog assignment={extendTarget} onClose={() => setExtendTarget(null)} onDone={() => { setExtendTarget(null); reload(); }} setToast={setToast} />}</>;
+  return <><button className="back-link" onClick={onBack}><CaretRight size={15} /> 返回任务列表</button><PageHeader eyebrow="任务详情" title={campaign.name} description={`${campaign.storeName} · ${formatTime(campaign.startsAt)} 至 ${formatTime(campaign.dueAt)}`} action={actions} /><section className="campaign-summary"><div><span>任务状态</span><strong>{toStatusLabel(campaign.status)}</strong></div><div><span>指派人数</span><strong>{assignmentRows.length} 人</strong></div><div><span>逾期任务</span><strong>{campaign.overdueCount || 0} 项</strong></div></section>{campaign.commonInstruction && <section className="panel compact-panel"><strong>共用说明</strong><p>{campaign.commonInstruction}</p></section>}<section className="panel"><div className="panel-heading"><div><h2>探店员指派表</h2></div>{campaign.status === "draft" && <button className="admin-secondary" onClick={onAddInspector}><Plus size={16} /> 添加探店员</button>}</div><div className="status-tabs" role="tablist">{filterChips.map(({ value, label, count }) => <button key={value} className={statusFilter === value ? "is-active" : ""} onClick={() => setStatusFilter(value)}>{label}<span>{count}</span></button>)}</div><div className="data-table-wrap"><table className="data-table"><thead><tr><th>探店员</th><th>任务类型</th><th>问卷版本</th><th>个人时间</th><th>状态</th><th>操作</th></tr></thead><tbody>{visibleAssignments.map((row) => { const main = mainActionOf(row); const menuItems = menuItemsOf(row); return <tr key={row.id}><td><strong>{row.inspectorName}</strong></td><td>{row.taskType === "secret" ? "暗访" : "明察"}</td><td>{row.questionnaireName}</td><td>{formatTime(row.startsAt)} 至 {formatTime(row.dueAt)}</td><td><StatusBadge>{toStatusLabel(row.status)}</StatusBadge></td><td><div className="table-actions">{main && <button onClick={main.onClick}>{main.label}</button>}<MoreMenu items={menuItems} /></div></td></tr>; })}</tbody></table></div></section>{exemptionView && <ExemptionPanel state={exemptionView} onClose={() => setExemptionView(null)} onRevoke={(exemption) => askReason(ask, { title: "撤销这次打卡豁免？", description: "撤销后探店员需重新完成到店打卡。", danger: true, reasonLabel: "撤销原因", confirmLabel: "撤销豁免", path: API.admin.revokeExemption(exemptionView.assignment.id, exemption.id), body: { revision: exemption.revision }, success: "打卡豁免已撤销", onSuccess: () => inspectExemptions(exemptionView.assignment) })} />}{extendTarget && <ExtendDialog assignment={extendTarget} onClose={() => setExtendTarget(null)} onDone={() => { setExtendTarget(null); reload(); }} setToast={setToast} />}</>;
 }
 
 function ExemptionPanel({ state, onClose, onRevoke }) {
@@ -1002,7 +1009,7 @@ function QuestionnaireDetail({ version, questionRows, setQuestionRows, categorie
   const askAddQuestion = () => {
     const activeChoices = (categories || []).filter((category) => category.active).map((category) => ({ value: category.code, label: category.name }));
     const choices = activeChoices.length > 0 ? activeChoices : filterOptions.map((option) => ({ value: option.code, label: option.name }));
-    ask({ title: "添加题目", description: "新题将插入到所选分类最后一题之后，题号自动重排。", fields: [{ name: "category", label: "题目分类", required: true, type: "select", options: choices }, { name: "text", label: "题目内容", required: true, type: "textarea", placeholder: "例如：地面是否干净无杂物" }, { name: "maxScore", label: "分值", type: "number", placeholder: "默认 2" }], initialValues: { maxScore: 2, ...(questionFilter ? { category: questionFilter } : {}) }, build: (values) => ({ category: values.category, text: values.text.trim(), maxScore: Number(values.maxScore || 2) }), path: API.admin.createQuestion(version.id), success: "题目已添加", onSuccess: reloadQuestions });
+    ask({ title: "添加题目", description: "新题将插入到所选分类最后一题之后，题号自动重排。", fields: [{ name: "category", label: "题目分类", required: true, type: "select", options: choices }, { name: "text", label: "题目内容", required: true, type: "textarea", placeholder: "例如：地面是否干净无杂物" }, { name: "maxScore", label: "分值", type: "number", placeholder: "默认 2" }], initialValues: { maxScore: 2, category: questionFilter || choices[0]?.value || "" }, build: (values) => ({ category: values.category, text: values.text.trim(), maxScore: Number(values.maxScore || 2) }), path: API.admin.createQuestion(version.id), success: "题目已添加", onSuccess: reloadQuestions });
   };
   // 发布成功后立即后台刷新：版本状态/乐观锁翻转为已发布，界面即刻只读。
   const publishVersion = () => run({ title: "发布这个问卷版本？", description: "题目、题号连续性和证据配置已通过前端检查，系统将再次检查。", path: API.admin.publishQuestionnaireVersion(version.id), body: { revision: version.revision }, success: "问卷版本已发布", onSuccess: reload });
@@ -1043,6 +1050,9 @@ function QuestionnaireEditor({ onBack, run, setToast, categories }) {
   draftRef.current = { name, questions };
   const draftBaselineRef = useRef({ name, questions });
   useNavigationGuard(useCallback(() => JSON.stringify(draftRef.current) !== JSON.stringify(draftBaselineRef.current), []));
+  // 「创建并发布」检查点：第一步已创建版本、第二步发布失败时，重试复用该草稿，
+  // 不再重复新建孤儿版本；指纹不一致（用户改稿）才按新内容重新创建。
+  const createdVersionRef = useRef(null);
   const patchQuestion = (number, field, value) => setQuestions((current) => current.map((question) => question.number === number ? { ...question, [field]: value } : question));
   const addQuestion = () => setQuestions((current) => [...current, { number: current.length + 1, category: defaultCategory, text: "", maxScore: 2, scoreWipe: false, imageRequired: false, imageMaxCount: 3, audioRequired: false, audioMaxDurationSeconds: 10 }]);
   const removeQuestion = (number) => setQuestions((current) => current.length <= 1 ? current : current.filter((question) => question.number !== number).map((question, index) => ({ ...question, number: index + 1 })));
@@ -1062,8 +1072,8 @@ function QuestionnaireEditor({ onBack, run, setToast, categories }) {
     const filled = questions.filter((question) => question.text.trim());
     if (!name.trim()) { setToast("请填写问卷名称", "error"); return null; }
     if (filled.length === 0) { setToast("请至少填写一道题目", "error"); return null; }
-    const parsed = QuestionnaireVersionCreateSchema.safeParse({ name: name.trim(), questions: filled.map((question) => {
-      const base = { number: question.number, category: question.category, text: question.text.trim(), maxScore: question.maxScore, scoreWipe: Boolean(question.scoreWipe) };
+    const parsed = QuestionnaireVersionCreateSchema.safeParse({ name: name.trim(), questions: filled.map((question, index) => {
+      const base = { number: index + 1, category: question.category, text: question.text.trim(), maxScore: question.maxScore, scoreWipe: Boolean(question.scoreWipe) };
       const requiresEvidence = question.imageRequired || question.audioRequired;
       return requiresEvidence ? { ...base, evidence: { evidenceRequired: true, imageRequired: question.imageRequired, audioRequired: question.audioRequired, imageMaxCount: question.imageMaxCount, audioMaxDurationSeconds: question.audioMaxDurationSeconds } } : base;
     }) });
@@ -1085,7 +1095,19 @@ function QuestionnaireEditor({ onBack, run, setToast, categories }) {
       if (badRow) { rowRefs.current[badRow.number]?.scrollIntoView({ behavior: "smooth", block: "center" }); setToast(`发布检查未通过：第 ${badRow.number} 题，${rowCheckError(badRow, wipeConflicts)}`, "error"); }
       return;
     }
-    run({ title: "创建并发布这个问卷版本？", description: `将创建并发布 V1，共 ${draft.filled.length} 道题。若发布失败，草稿会保留，可回列表继续处理。`, execute: async () => { const created = await request(API.admin.createQuestionnaireVersion, { method: "POST", body: draft.parsed.data }); await request(API.admin.publishQuestionnaireVersion(created.version.id), { method: "POST", body: { revision: created.version.revision } }); draftBaselineRef.current = { ...draftRef.current }; }, success: "问卷已发布", onSuccess: onBack });
+    run({ title: "创建并发布这个问卷版本？", description: `将创建并发布 V1，共 ${draft.filled.length} 道题。若发布失败，草稿会保留，可回列表继续处理。`, execute: async () => {
+      const payload = draft.parsed.data;
+      const fingerprint = JSON.stringify(payload);
+      const checkpoint = createdVersionRef.current;
+      let created = checkpoint?.fingerprint === fingerprint ? checkpoint.version : null;
+      if (!created) {
+        created = (await request(API.admin.createQuestionnaireVersion, { method: "POST", body: payload })).version;
+        createdVersionRef.current = { fingerprint, version: created };
+      }
+      await request(API.admin.publishQuestionnaireVersion(created.id), { method: "POST", body: { revision: created.revision } });
+      createdVersionRef.current = null;
+      draftBaselineRef.current = { ...draftRef.current };
+    }, retryableExecute: true, success: "问卷已发布", onSuccess: onBack });
   };
   return <><button className="back-link" onClick={onBack}><CaretRight size={15} /> 返回版本列表</button><PageHeader eyebrow="问卷题库" title="新建问卷" description="填写问卷名称和题目（题号自动 1–N，数量不限）。" /><section className="panel"><div className="field-grid"><label className="admin-field"><span>问卷名称</span><input value={name} onChange={(event) => setName(event.target.value)} placeholder="例如：暗访问卷 2026 夏季版" /></label></div><div className="questionnaire-editor"><aside><div className="questionnaire-version"><span>草稿</span><strong>新建版本</strong><small>{questions.filter((question) => question.text.trim()).length} / {questions.length} 道已填写</small></div></aside><div className="questionnaire-write-main"><div className="question-write-list">{questions.map((question) => <div key={question.number} className="question-write-row" ref={(el) => { rowRefs.current[question.number] = el; }}><span className="question-write-number">{question.number}</span><select value={question.category} onChange={(event) => patchQuestion(question.number, "category", event.target.value)}>{activeCategories.map((category) => <option key={category.code} value={category.code}>{category.name}</option>)}</select><input value={question.text} onChange={(event) => patchQuestion(question.number, "text", event.target.value)} placeholder={`第 ${question.number} 题内容`} /><input className="question-write-score" type="number" min="0" max="10" value={question.maxScore} onChange={(event) => patchQuestion(question.number, "maxScore", Number(event.target.value))} /><label className="qw-evidence"><input type="checkbox" checked={question.imageRequired} onChange={(event) => patchQuestion(question.number, "imageRequired", event.target.checked)} />照片</label>{question.imageRequired && <input className="question-write-score" type="number" min="1" max="9" title="照片最多张数" aria-label={`第 ${question.number} 题照片最多张数`} value={question.imageMaxCount} onChange={(event) => patchQuestion(question.number, "imageMaxCount", Number(event.target.value))} />}<label className="qw-evidence"><input type="checkbox" checked={question.audioRequired} onChange={(event) => patchQuestion(question.number, "audioRequired", event.target.checked)} />录音</label>{question.audioRequired && <input className="question-write-score" type="number" min="1" max="60" title="录音最长秒数" aria-label={`第 ${question.number} 题录音最长秒数`} value={question.audioMaxDurationSeconds} onChange={(event) => patchQuestion(question.number, "audioMaxDurationSeconds", Number(event.target.value))} />}<label className="qw-evidence"><input type="checkbox" checked={question.scoreWipe} onChange={(event) => patchQuestion(question.number, "scoreWipe", event.target.checked)} />分数清零题</label>{question.text.trim() && rowCheckError(question, wipeConflicts) && <em className="qw-error">{rowCheckError(question, wipeConflicts)}</em>}<button className="qw-remove" disabled={questions.length <= 1} onClick={() => removeQuestion(question.number)} aria-label={`删除第 ${question.number} 题`}>−</button></div>)}</div><div className="question-write-toolbar"><button className="admin-secondary" onClick={addQuestion}><Plus size={15} /> 添加题目（{questions.length} 道）</button></div></div></div><div className="editor-footer"><button className="admin-secondary" onClick={save}>保存草稿</button><button className="admin-primary" onClick={saveAndPublish}>创建并发布</button></div></section></>;
 }
@@ -1146,23 +1168,45 @@ function QuestionEvidenceEditor({ version, question, onSaved, onDirtyChange, run
   return <div className="question-editor-panel"><div className="editor-heading"><div><span>{question.categoryName || categoryLabel(question.category)} · 第 {question.number} 题</span><h2>题目设置</h2></div><StatusBadge>{disabled ? "已发布" : "草稿可编辑"}</StatusBadge></div><label className="admin-field"><span>题目内容</span><textarea value={text} readOnly={disabled} rows="4" onChange={(event) => patchDraft({ text: event.target.value })} /></label><label className="admin-field"><span>分值</span><input type="number" min="0" max="10" disabled={disabled} value={maxScore} onChange={(event) => patchDraft({ maxScore: Number(event.target.value) })} /></label><label className="toggle-row"><span><strong>分数清零题</strong><small>勾选后，探员对该题选“是”时，该分类全部题目按 0 分计</small></span><input type="checkbox" disabled={disabled} checked={Boolean(scoreWipe)} onChange={(event) => patchDraft({ scoreWipe: event.target.checked })} /><i /></label><section className="evidence-settings"><div><h3>不得分证据要求</h3><small className="muted">现行探员端策略：问题照片对所有题目开放且为选填、每次最多 4 张（此处历史“需要图片”配置不再作为强制要求，已保存的旧照片全部保留）；录音要求仍按下方配置执行。</small></div><label className="toggle-row"><span><strong>不得分时要求上传证据</strong></span><input type="checkbox" disabled={disabled} checked={evidence.evidenceRequired} onChange={(event) => patchEvidence({ evidenceRequired: event.target.checked, imageRequired: event.target.checked ? evidence.imageRequired : false, audioRequired: event.target.checked ? evidence.audioRequired : false })} /><i /></label>{evidence.evidenceRequired && <div className="evidence-checks"><label><input type="checkbox" disabled={disabled} checked={evidence.imageRequired} onChange={(event) => patchEvidence({ imageRequired: event.target.checked })} /><span><strong>需要图片</strong></span></label><label><input type="checkbox" disabled={disabled} checked={evidence.audioRequired} onChange={(event) => patchEvidence({ audioRequired: event.target.checked })} /><span><strong>需要音频</strong></span></label></div>}{evidence.imageRequired && <label className="admin-field"><span>照片最多（张）</span><input type="number" min="1" max="9" disabled={disabled} value={evidence.imageMaxCount} onChange={(event) => patchEvidence({ imageMaxCount: Number(event.target.value) })} /></label>}{evidence.audioRequired && <label className="admin-field"><span>录音最长（秒）</span><input type="number" min="1" max="60" disabled={disabled} value={evidence.audioMaxDurationSeconds} onChange={(event) => patchEvidence({ audioMaxDurationSeconds: Number(event.target.value) })} /></label>}{invalid && <p className="form-message">请至少选择一种证据类型</p>}</section>{!disabled && <div className="editor-footer"><button className="admin-primary" disabled={invalid} onClick={save}>保存题目设置</button></div>}</div>;
 }
 
+// 高级筛选键（WP3-F 收进「更多筛选」）：URL 恢复这些键时必须自动展开面板，否则已应用值藏在收起区。
+const hasAdvancedSubmissionFilters = (source) => Boolean(source.regionName || source.status || source.campaignName || source.businessNo || source.minScoreRate || source.maxIssueCount);
+
+// 提交记录的筛选键集（与 routes 的 LIST_QUERY_KEYS.submissions 同源）：草稿初值、重置与
+// 「应用筛选」写入 URL 后的解析共用一份，避免键集漂移让导出体与列表筛选脱节。
+const EMPTY_SUBMISSION_FILTERS = { brandId: "", storeName: "", regionName: "", campaignName: "", businessNo: "", inspectorName: "", status: "", submittedFrom: "", submittedTo: "", minScoreRate: "", maxIssueCount: "" };
+
+// URL 查询参数 → 已应用筛选：只认上面的键（与列表 URL 白名单一致）。
+const appliedSubmissionFilters = (params) => {
+  const next = { ...EMPTY_SUBMISSION_FILTERS };
+  for (const key of Object.keys(EMPTY_SUBMISSION_FILTERS)) {
+    const value = params.get(key);
+    if (value) next[key] = value;
+  }
+  return next;
+};
+
+// 导出确认时用：先按「应用筛选」同一 URL 构造（adminPaths.submissions 白名单编码），
+// 再用同一解析得到应用后的 applied——导出体与随后渲染/请求的列表筛选严格同源。
+const appliedSubmissionFiltersOf = (filters) => {
+  const href = adminPaths.submissions(filters);
+  return appliedSubmissionFilters(new URLSearchParams(href.split("?")[1] || ""));
+};
+
 function Submissions({ appliedQuery, onApply, onOpen, run, setToast }) {
   const { expire } = useAdminAuth();
   // 提交详情改由路由承载（/admin/submissions/:id）。「已应用筛选」以列表 URL 查询串为准
   // （白名单键）：进入详情再返回（站内/浏览器返回）筛选与结果保持，刷新/书签同样恢复；
   // 草稿输入初值取自已应用筛选，请求契约（键名与取值）不变。
-  const emptyFilters = { brandId: "", storeName: "", regionName: "", campaignName: "", businessNo: "", inspectorName: "", status: "", submittedFrom: "", submittedTo: "", minScoreRate: "", maxIssueCount: "" };
-  const applied = useMemo(() => {
-    const next = { ...emptyFilters };
-    for (const key of Object.keys(emptyFilters)) {
-      const value = appliedQuery.get(key);
-      if (value) next[key] = value;
-    }
-    return next;
-  }, [appliedQuery]);
+  const applied = useMemo(() => appliedSubmissionFilters(appliedQuery), [appliedQuery]);
   const [filters, setFilters] = useState(applied); // 草稿输入：进页时以已应用筛选为初值
   // WP3-F：区域/问卷状态挪进「更多筛选」后，URL 恢复这两键时也必须自动展开，否则已应用值会藏起
-  const [showAdvanced, setShowAdvanced] = useState(() => Boolean(applied.regionName || applied.status || applied.campaignName || applied.businessNo || applied.minScoreRate || applied.maxIssueCount));
+  const [showAdvanced, setShowAdvanced] = useState(() => hasAdvancedSubmissionFilters(applied));
+  // 浏览器后退/前进会更新 appliedQuery（已应用筛选）：同步回草稿输入，避免输入框与结果列表脱节；
+  // 恢复的 URL 含高级筛选键时同步展开面板（不自动收起用户手动展开的状态）。
+  useEffect(() => {
+    setFilters(applied);
+    setShowAdvanced((current) => current || hasAdvancedSubmissionFilters(applied));
+  }, [applied]);
   // 列表查询走 usePagedRemote：首屏与「应用筛选」都会换 path → 游标重置从第一页取 100 条；
   // order=desc 按实际提交时间倒序（最新在前，服务端以 submitted_at 全局排序）；「共 X 条」使用后端 total。
   const submissionsPath = useMemo(() => {
@@ -1208,13 +1252,16 @@ function Submissions({ appliedQuery, onApply, onOpen, run, setToast }) {
     if (source.maxIssueCount !== "") mapped.maxIssueCount = Number(source.maxIssueCount);
     return mapped;
   };
-  // 文本类筛选（含状态、品牌）不进导出请求，导出前需要向用户说明
+  // 文本类筛选（含状态、品牌）不进导出请求，导出前需要向用户说明。
+  // 导出在点「确认」时先应用当前草稿筛选（与「应用筛选」同一路径），导出体取应用后的 applied：
+  // 既有 E2E「填写后直接导出」仍携带新筛选，同时保证导出与结果列表/URL 严格一致。
   const hasTextFilter = Boolean(filters.brandId || filters.storeName || filters.regionName || filters.campaignName || filters.businessNo || filters.inspectorName || filters.status);
   // 应用筛选/重置都写入列表 URL：path 变化让 usePagedRemote 自动重置游标重查第一页。
   const query = (nextFilters = filters) => onApply(nextFilters);
-  const reset = () => { setFilters(emptyFilters); onApply(emptyFilters); };
+  const reset = () => { setFilters(EMPTY_SUBMISSION_FILTERS); onApply(EMPTY_SUBMISSION_FILTERS); };
   const hasFilter = Object.values(filters).some((value) => value !== "");
-  const exportResult = () => run({ title: "导出当前结果？", description: hasTextFilter ? "导出仅支持时间范围和不得分数筛选；门店、区域、探店员等文本类筛选将被忽略。" : "将按当前筛选条件生成 Excel 文件，下载链接有时效。", path: API.admin.exports, body: { filters: exportFiltersOf(filters) }, success: "筛选结果导出已创建" });
+  // 取消弹窗只关弹窗（Modal onCancel → setConfirm(null)），不会走 beforeSend：不应用筛选、不改 URL、不刷新列表、不发请求。
+  const exportResult = () => run({ title: "导出当前结果？", description: hasTextFilter ? "导出仅支持时间范围和不得分数筛选；门店、区域、探店员等文本类筛选将被忽略。" : "将按当前筛选条件生成 Excel 文件，下载链接有时效。", path: API.admin.exports, beforeSend: () => onApply(filters), body: () => ({ filters: exportFiltersOf(appliedSubmissionFiltersOf(filters)) }), success: "筛选结果导出已创建" });
   return <div className="submissions-page"><PageHeader eyebrow="提交记录" title="提交记录" description="查看探店员提交的完整问卷、现场证据、菜品记录和评分结果。" /><section className="panel submission-filters"><div className="filter-card-heading"><h2>筛选条件</h2></div>{/* WP3-F：第一行只留常用四项（品牌/门店/探店员/提交时间），区域、问卷状态挪进「更多筛选」；
     探店员换 SearchSelect（可搜索 + 内置「加载更多」插槽），筛选状态仍走同一 patchFilter。
     区域/问卷状态/任务/任务编号/最低得分率/最多不得分数的 value/onChange 契约与原来一字不差。 */}
@@ -1251,7 +1298,25 @@ function SubmissionDetail({ detail, submissionId, reload, setToast }) {
     previewStatus 分支文案、restoreReceipt 调用与 disabled 逻辑一字未动 */}
 {archivedReceipts.length > 0 && <section className="panel"><div className="panel-heading"><div><h2>小票原图归档</h2></div></div>{archivedReceipts.map((receipt) => <div key={receipt.id} className="receipt-archive-row"><div className="receipt-archive-info"><span>第 {(detail.receiptComparison?.receipts || []).indexOf(receipt) + 1} 张小票</span>{receipt.previewStatus === "restoring" ? <span className="muted">归档恢复中，完成后刷新可查看</span> : <span className="muted">原图在归档冷存储</span>}</div>{receipt.previewStatus !== "restoring" && <button className="admin-secondary" disabled={restorePending} onClick={() => restoreReceipt(receipt.id)}>{restorePending ? "正在请求恢复…" : "恢复原图"}</button>}</div>)}</section>}<ReceiptComparison comparison={detail.receiptComparison} />{/* WP3-F：完整题目加「只看不得分/全部题目」切换（分段控件，原生按钮 aria-pressed，键盘可达）；
     列表仅按视图过滤 questions 数组，article 结构与证据预览一字未动 */}
-<section className="panel questions-panel"><div className="panel-heading"><div><h2>完整题目</h2></div><div className="question-view-toggle" role="group" aria-label="题目视图切换"><button type="button" className={questionView === "unscored" ? "is-active" : ""} aria-pressed={questionView === "unscored"} onClick={() => setQuestionView("unscored")}>只看不得分（{unscoredCount}）</button><button type="button" className={questionView === "all" ? "is-active" : ""} aria-pressed={questionView === "all"} onClick={() => setQuestionView("all")}>全部题目（{questions.length}）</button></div></div><div className="submission-question-list">{visibleQuestions.map((question) => <article key={question.id}><span>第 {question.number} 题</span><strong>{question.text}</strong><p>{question.answer === "scored" ? "得分" : "不得分"}{question.issueRemark ? ` · ${question.issueRemark}` : ""}</p><div className="evidence-preview-list">{question.attachments?.map((attachment) => attachment.type === "image" ? <a key={attachment.id} href={attachment.previewUrl} target="_blank" rel="noreferrer"><img src={attachment.previewUrl} alt={`第 ${question.number} 题证据`} /></a> : <div key={attachment.id}><audio controls preload="none" src={attachment.previewUrl} /><small>{attachment.durationSeconds ? `${attachment.durationSeconds} 秒` : "音频证据"}</small></div>)}{question.previewUrls?.map((url) => <a key={url} href={url} target="_blank" rel="noreferrer">查看证据</a>)}</div></article>)}{questionView === "unscored" && visibleQuestions.length === 0 && <p className="muted">本题单没有不得分题</p>}</div></section><section className="panel"><div className="panel-heading"><div><h2>菜品记录</h2></div></div>{detail.dishes?.length ? <div className="dish-result-list">{detail.dishes.map((dish) => <article key={dish.id}><strong>{dish.actualName || dish.plannedName || "未命名菜品"}</strong><span>{dishStatusLabel(dish.fulfillmentStatus)} · {dish.quantity} 份</span><p>{dish.fullySatisfied ? "已满意" : dish.evaluation || "未填写评价"}</p></article>)}</div> : <p>本次提交没有菜品记录</p>}</section><section className="panel"><div className="panel-heading"><div><h2>其他记录</h2></div></div>{highlightEntries.length === 0 ? <p className="muted">本次提交未填写闪光点</p> : <div className="highlight-result-list">{highlightEntries.map((entry, index) => <article key={entry.id}><strong>闪光点 {index + 1}</strong><p>{entry.text || "（未填写文字）"}</p>{entry.photos?.length > 0 && <div className="evidence-preview-list">{entry.photos.map((photo) => photo.previewUrl ? <a key={photo.id} href={photo.previewUrl} target="_blank" rel="noreferrer"><img src={photo.previewUrl} alt={`闪光点 ${index + 1} 照片`} /></a> : <span key={photo.id} className="muted">照片暂不可预览</span>)}</div>}</article>)}</div>}<p><strong>其他建议：</strong>{detail.suggestion || "未填写"}</p></section>{detail.auditLogs?.length > 0 && <section className="panel"><div className="panel-heading"><div><h2>提交审计记录</h2></div></div><div className="audit-timeline">{detail.auditLogs.map((log) => <div key={log.id}><span>{formatTime(log.createdAt)}</span><strong>{log.actionLabel}</strong><small>{log.actorName}</small></div>)}</div></section>}</>;
+<section className="panel questions-panel"><div className="panel-heading"><div><h2>完整题目</h2></div><div className="question-view-toggle" role="group" aria-label="题目视图切换"><button type="button" className={questionView === "unscored" ? "is-active" : ""} aria-pressed={questionView === "unscored"} onClick={() => setQuestionView("unscored")}>只看不得分（{unscoredCount}）</button><button type="button" className={questionView === "all" ? "is-active" : ""} aria-pressed={questionView === "all"} onClick={() => setQuestionView("all")}>全部题目（{questions.length}）</button></div></div><div className="submission-question-list">{visibleQuestions.map((question) => <article key={question.id}><span>第 {question.number} 题</span><strong>{question.text}</strong><p>{question.answer === "scored" ? "得分" : "不得分"}{question.issueRemark ? ` · ${question.issueRemark}` : ""}</p><div className="evidence-preview-list">{question.attachments?.map((attachment) => {
+  // previewUrl 可能为 null（无 evidence:read 或归档恢复中）：不渲染空的 a/img/audio，给出不可预览提示。
+  // 图片本身仍按非空地址渲染（data: 预览在测试/历史数据中存在），仅不安全地址不再包成可点击链接。
+  const safeUrl = safeHttpUrl(attachment.previewUrl);
+  if (!attachment.previewUrl) return <span key={attachment.id} className="muted">证据暂不可预览</span>;
+  if (attachment.type === "image") {
+    const image = <img src={attachment.previewUrl} alt={`第 ${question.number} 题证据`} />;
+    return safeUrl ? <a key={attachment.id} href={safeUrl} target="_blank" rel="noopener noreferrer">{image}</a> : <Fragment key={attachment.id}>{image}</Fragment>;
+  }
+  return <div key={attachment.id}><audio controls preload="none" src={attachment.previewUrl} /><small>{attachment.durationSeconds ? `${attachment.durationSeconds} 秒` : "音频证据"}</small></div>;
+})}{question.previewUrls?.map((url) => {
+  const safeUrl = safeHttpUrl(url);
+  return safeUrl ? <a key={url} href={safeUrl} target="_blank" rel="noopener noreferrer">查看证据</a> : null;
+})}</div></article>)}{questionView === "unscored" && visibleQuestions.length === 0 && <p className="muted">本题单没有不得分题</p>}</div></section><section className="panel"><div className="panel-heading"><div><h2>菜品记录</h2></div></div>{detail.dishes?.length ? <div className="dish-result-list">{detail.dishes.map((dish) => <article key={dish.id}><strong>{dish.actualName || dish.plannedName || "未命名菜品"}</strong><span>{dishStatusLabel(dish.fulfillmentStatus)} · {dish.quantity} 份</span><p>{dish.fullySatisfied ? "已满意" : dish.evaluation || "未填写评价"}</p></article>)}</div> : <p>本次提交没有菜品记录</p>}</section><section className="panel"><div className="panel-heading"><div><h2>其他记录</h2></div></div>{highlightEntries.length === 0 ? <p className="muted">本次提交未填写闪光点</p> : <div className="highlight-result-list">{highlightEntries.map((entry, index) => <article key={entry.id}><strong>闪光点 {index + 1}</strong><p>{entry.text || "（未填写文字）"}</p>{entry.photos?.length > 0 && <div className="evidence-preview-list">{entry.photos.map((photo) => {
+  const safeUrl = safeHttpUrl(photo.previewUrl);
+  if (!photo.previewUrl) return <span key={photo.id} className="muted">照片暂不可预览</span>;
+  const image = <img src={photo.previewUrl} alt={`闪光点 ${index + 1} 照片`} />;
+  return safeUrl ? <a key={photo.id} href={safeUrl} target="_blank" rel="noopener noreferrer">{image}</a> : <Fragment key={photo.id}>{image}</Fragment>;
+})}</div>}</article>)}</div>}<p><strong>其他建议：</strong>{detail.suggestion || "未填写"}</p></section>{detail.auditLogs?.length > 0 && <section className="panel"><div className="panel-heading"><div><h2>提交审计记录</h2></div></div><div className="audit-timeline">{detail.auditLogs.map((log) => <div key={log.id}><span>{formatTime(log.createdAt)}</span><strong>{log.actionLabel}</strong><small>{log.actorName}</small></div>)}</div></section>}</>;
 }
 
 function Exports({ data, run, pager }) {
@@ -1261,7 +1326,7 @@ function Exports({ data, run, pager }) {
   // WP3-G：空态从纯文字改为引导卡片（图标+标题+两个跳转入口）；rows 非空时表格渲染一字未动
   return <><PageHeader eyebrow="导出中心" title="导出中心" description="展示历史导出任务与结果；新的导出在「数据看板」页（当前筛选）或「提交记录」页（单份/汇总）发起。" />
     <div className="results-header"><div><h2>导出记录</h2><span className="result-count">{pager?.hasMore ? `已加载 ${rows.length}+ 条` : `共 ${rows.length} 条`}</span></div></div>
-    {rows.length === 0 ? <section className="panel exports-empty"><Export size={30} weight="duotone" /><strong>还没有导出记录</strong><p>导出任务创建后会在这里显示进度和下载链接。</p><div className="exports-empty-actions"><button className="admin-secondary" onClick={() => navigate(adminPaths.page("dashboard"))}>去数据看板导出</button><button className="admin-secondary" onClick={() => navigate(adminPaths.page("submissions"))}>去提交记录导出</button></div></section> : <DataPanel><table className="data-table"><thead><tr><th>文件</th><th>类型</th><th>创建人</th><th>创建时间</th><th>状态</th><th>操作</th></tr></thead><tbody>{rows.map((row) => <tr key={row.id}><td><strong>{row.fileName}</strong></td><td>{exportKindLabel(row.kind)}</td><td>{row.createdByName}</td><td>{formatTime(row.createdAt)}</td><td><StatusBadge>{toStatusLabel(row.status)}</StatusBadge></td><td><div className="table-actions">{row.downloadUrl ? <a href={row.downloadUrl}>下载</a> : <span className="muted">{row.status === "failed" ? exportFailureHint(row.failureCode) : row.status === "expired" ? "—" : "生成中"}</span>}<button onClick={() => reexport(row)}>重新导出</button></div></td></tr>)}</tbody></table></DataPanel>}
+    {rows.length === 0 ? <section className="panel exports-empty"><Export size={30} weight="duotone" /><strong>还没有导出记录</strong><p>导出任务创建后会在这里显示进度和下载链接。</p><div className="exports-empty-actions"><button className="admin-secondary" onClick={() => navigate(adminPaths.page("dashboard"))}>去数据看板导出</button><button className="admin-secondary" onClick={() => navigate(adminPaths.page("submissions"))}>去提交记录导出</button></div></section> : <DataPanel><table className="data-table"><thead><tr><th>文件</th><th>类型</th><th>创建人</th><th>创建时间</th><th>状态</th><th>操作</th></tr></thead><tbody>{rows.map((row) => { const downloadUrl = safeHttpUrl(row.downloadUrl); return <tr key={row.id}><td><strong>{row.fileName}</strong></td><td>{exportKindLabel(row.kind)}</td><td>{row.createdByName}</td><td>{formatTime(row.createdAt)}</td><td><StatusBadge>{toStatusLabel(row.status)}</StatusBadge></td><td><div className="table-actions">{downloadUrl ? <a href={downloadUrl} target="_blank" rel="noopener noreferrer">下载</a> : <span className="muted">{row.status === "failed" ? exportFailureHint(row.failureCode) : row.status === "expired" ? "—" : "生成中"}</span>}<button onClick={() => reexport(row)}>重新导出</button></div></td></tr>; })}</tbody></table></DataPanel>}
     <LoadMorePager rows={rows} hasMore={pager?.hasMore} loadingMore={pager?.loadingMore} moreError={pager?.moreError} onLoadMore={pager?.loadMore} unit="条记录" /></>;
 }
 
@@ -1279,6 +1344,7 @@ const AUDIT_RANGE_OPTIONS = [{ value: 7, label: "近 7 天" }, { value: 30, labe
 const AUDIT_PAGE_SIZE = 50;
 
 function Audits() {
+  const { expire } = useAdminAuth();
   // 自带筛选与游标分页：筛选条件「应用」后生效，加载更多沿用当前条件拼接 cursor。
   const [filters, setFilters] = useState({ days: 30, group: "", actor: "" });
   const [applied, setApplied] = useState({ days: 30, group: "", actor: "" });
@@ -1288,31 +1354,60 @@ function Audits() {
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState("");
+  const moreAbortRef = useRef(null);
 
-  const fetchPage = useCallback(async (query, mode, pageCursor) => {
+  const fetchPage = useCallback(async (query, mode, pageCursor, signal) => {
     const params = new URLSearchParams({ days: String(query.days), limit: String(AUDIT_PAGE_SIZE) });
     if (query.group) params.set("group", query.group);
     if (query.actor.trim()) params.set("actor", query.actor.trim());
     if (pageCursor) params.set("cursor", pageCursor);
-    const result = await request(`${API.admin.audits}?${params}`, { schema: ADMIN_LIST_SCHEMAS.audits });
-    setRows((current) => mode === "more" ? [...current, ...result.items] : result.items);
+    const result = await request(`${API.admin.audits}?${params}`, { schema: ADMIN_LIST_SCHEMAS.audits, signal });
+    if (signal?.aborted) return;
+    setRows((current) => {
+      if (mode !== "more") return result.items;
+      // 加载更多按 id 去重：游标跨页重叠（并发追加）时不重复渲染同一行。
+      const seen = new Set(current.map((row) => row.id));
+      return [...current, ...result.items.filter((row) => !seen.has(row.id))];
+    });
     setCursor(result.items.length ? result.items.at(-1).id : null);
     setHasMore(Boolean(result.nextCursor));
   }, []);
 
   useEffect(() => {
+    const controller = new AbortController();
     let active = true;
+    // 筛选切换：先中止在途的「加载更多」并同步复位状态——旧筛选的迟到响应不得追加进新列表/污染游标；
+    // 只 abort 而不复位会让 finally 跳过 setLoadingMore(false)，按钮永久禁用。
+    moreAbortRef.current?.abort();
+    moreAbortRef.current = null;
+    setLoadingMore(false);
     setLoading(true);
     setError("");
-    fetchPage(applied, "replace").catch((loadError) => { if (active) setError(loadError.message); })
-      .finally(() => { if (active) setLoading(false); });
-    return () => { active = false; };
-  }, [applied, fetchPage]);
+    fetchPage(applied, "replace", null, controller.signal)
+      .catch((loadError) => {
+        if (!active || controller.signal.aborted || loadError?.name === "AbortError") return;
+        if (loadError.kind === "session") { expire(); return; }
+        setError(loadError.message);
+      })
+      .finally(() => { if (active && !controller.signal.aborted) setLoading(false); });
+    return () => { active = false; controller.abort(); moreAbortRef.current?.abort(); };
+  }, [applied, fetchPage, expire]);
 
   const loadMore = async () => {
+    // 同步 ref 守卫：state 更新是异步的，快速双击时仅靠 loadingMore 仍会发出重复请求。
+    if (loadingMore || moreAbortRef.current) return;
+    const controller = new AbortController();
+    moreAbortRef.current = controller;
     setLoadingMore(true);
-    try { await fetchPage(applied, "more", cursor); } catch (loadError) { setError(loadError.message); }
-    finally { setLoadingMore(false); }
+    try { await fetchPage(applied, "more", cursor, controller.signal); }
+    catch (loadError) {
+      if (controller.signal.aborted) return;
+      if (loadError.kind === "session") { expire(); return; }
+      setError(loadError.message);
+    } finally {
+      if (moreAbortRef.current === controller) moreAbortRef.current = null;
+      if (!controller.signal.aborted) setLoadingMore(false);
+    }
   };
   const patch = (field, value) => setFilters((current) => ({ ...current, [field]: value }));
   const apply = () => setApplied({ ...filters, actor: filters.actor.trim() });
@@ -1402,8 +1497,11 @@ function UserEditorRoute({ userId, onBackForKind, run, reload, setToast }) {
   const backLink = <button className="back-link" onClick={() => onBackForKind(state.row?.roleCode === "inspector" ? "inspector" : "admin")}><CaretRight size={15} /> 返回用户列表</button>;
   if (state.loading) return <>{backLink}<StatePanel title="正在加载账号数据…" /></>;
   if (state.error) return <>{backLink}<StatePanel title={state.error} action={<button className="admin-primary" onClick={() => setAttempt((value) => value + 1)}>重新加载</button>} /></>;
-  const kind = state.row.roleCode === "inspector" ? "inspector" : "admin";
-  return <UserEditor mode="edit" kind={kind} row={state.row} onBack={() => onBackForKind(kind)} run={run} reload={reload} setToast={setToast} />;
+  // 审计员是独立后台角色：编辑时必须原样保留 kind=auditor，不能错映为管理员后被降级。
+  const kind = state.row.roleCode === "inspector" ? "inspector" : state.row.roleCode === "auditor" ? "auditor" : "admin";
+  // 返回列表按 tab 归属：审计员在「管理员账号」tab（UsersPage 的 tab 集合无 auditor），
+  // 不能把 kind 原样透传成非法的 ?tab=auditor（会回退到探员 tab）。
+  return <UserEditor mode="edit" kind={kind} row={state.row} onBack={() => onBackForKind(kind === "inspector" ? "inspector" : "admin")} run={run} reload={reload} setToast={setToast} />;
 }
 
 // 门店编辑路由：新建直接渲染空白表单；编辑按 id 拉取门店（GET /api/admin/stores/:id，
@@ -1413,29 +1511,39 @@ const BLANK_STORE = { name: "", businessNo: "", brandId: "", regionName: "", add
 const mapStoreRow = (row) => ({ ...row, latitude: row.latitudeGcj02, longitude: row.longitudeGcj02, accuracyAllowanceMaxMeters: row.accuracyAllowanceMaxMeters || 200 });
 function StoreEditorRoute({ storeId, onBack, onCreated, ask, notify }) {
   const { expire } = useAdminAuth();
-  const [state, setState] = useState({ loading: Boolean(storeId), error: "", store: storeId ? null : BLANK_STORE });
+  // loadedId 标记「当前 state 对应哪次加载」：从加载失败的门店 A 切到 B 时，A 的错误不得在 B 的
+  // 首帧闪现；未 settle 到当前 id 一律按加载中处理。
+  const [state, setState] = useState({ error: "", store: storeId ? null : BLANK_STORE, loadedId: null });
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
-    if (!storeId) return undefined;
+    // 从编辑页返回新建（storeId 变为 null）时，组件实例被复用：立即清掉旧门店，
+    // 否则 /admin/stores/new 会带着已加载门店渲染，保存会覆写已有门店。
+    if (!storeId) {
+      setState({ error: "", store: BLANK_STORE, loadedId: null });
+      return undefined;
+    }
     const controller = new AbortController();
-    setState({ loading: true, error: "", store: null });
+    setState({ error: "", store: null, loadedId: null });
     request(API.admin.storeDetail(storeId), { schema: z.object({ store: StoreRowSchema }), signal: controller.signal })
       .then((result) => {
         if (controller.signal.aborted) return;
-        setState({ loading: false, error: "", store: mapStoreRow(result.store) });
+        setState({ error: "", store: mapStoreRow(result.store), loadedId: storeId });
       })
       .catch((loadError) => {
         if (controller.signal.aborted) return;
-        setState({ loading: false, error: loadError.message, store: null }); // 会话过期也给出可重试错误态，重登后可重新加载
+        setState({ error: loadError.message, store: null, loadedId: storeId }); // 会话过期也给出可重试错误态，重登后可重新加载
         if (loadError.kind === "session") expire();
       });
     return () => controller.abort();
   }, [storeId, attempt, expire]);
   const brands = useAdminBrands({ expire });
   const backLink = <button className="back-link" onClick={onBack}><CaretRight size={15} /> 返回门店列表</button>;
-  if (state.loading) return <>{backLink}<StatePanel title="正在加载门店数据…" /></>;
-  if (state.error) return <>{backLink}<StatePanel title={state.error} action={<button className="admin-primary" onClick={() => setAttempt((value) => value + 1)}>重新加载</button>} /></>;
-  return <StoreEditor store={state.store} onBack={onBack} onCreated={onCreated} ask={ask} notify={notify} brands={brands} />;
+  // 新建恒用空白表单；编辑只有「加载结果已对应当前 storeId」才渲染表单或错误，避免旧门店数据/错误闪现。
+  const settled = Boolean(storeId) && state.loadedId === storeId;
+  if (Boolean(storeId) && !settled) return <>{backLink}<StatePanel title="正在加载门店数据…" /></>;
+  if (settled && state.error) return <>{backLink}<StatePanel title={state.error} action={<button className="admin-primary" onClick={() => setAttempt((value) => value + 1)}>重新加载</button>} /></>;
+  const store = storeId ? state.store : BLANK_STORE;
+  return <StoreEditor key={storeId || "new"} store={store} onBack={onBack} onCreated={onCreated} ask={ask} notify={notify} brands={brands} />;
 }
 
 // 权威品牌列表（编辑/新建路由独立加载，不再依赖列表页内存状态）：
@@ -1568,6 +1676,8 @@ const EXPORT_FAILURE_MESSAGES = {
   EXPORT_SUBMISSION_NOT_FOUND: "提交记录不存在或已超出当前数据范围，任务已终止。",
   EXPORT_SUBMISSION_REQUIRED: "导出任务未绑定提交记录，请重新发起导出。",
   EXPORT_COS_NOT_CONFIGURED: "导出文件服务尚未配置，请联系管理员后再试。",
+  SCOPE_FORBIDDEN: "你的数据范围已变更，该导出不在当前范围内。",
+  EXPORT_DOWNLOAD_UNAVAILABLE: "下载链接暂时不可用，请稍后重试。",
 };
 const exportFailureMessage = (code) => EXPORT_FAILURE_MESSAGES[code] || "导出失败，请重新生成；若反复失败请联系管理员处理。";
 
@@ -1665,7 +1775,10 @@ function SubmissionExport({ submissionId, setToast }) {
   const statusView = () => {
     if (error) return <span className="submission-export__message is-error" role="alert">{error}</span>;
     if (!job) return null;
-    if (job.status === "succeeded") return <span className="submission-export__message">Excel 文件已生成；下载链接有时效，请尽快下载：<a href={job.downloadUrl}>下载 Excel</a></span>;
+    if (job.status === "succeeded") {
+      const downloadUrl = safeHttpUrl(job.downloadUrl);
+      return <span className="submission-export__message">Excel 文件已生成；下载链接有时效，请尽快下载：{downloadUrl ? <a href={downloadUrl} target="_blank" rel="noopener noreferrer">下载 Excel</a> : <span className="muted">下载链接暂时不可用，请稍后重试</span>}</span>;
+    }
     if (job.status === "failed") return <span className="submission-export__message is-error" role="alert">{exportFailureMessage(job.failureCode)}</span>;
     if (job.status === "expired") return <span className="submission-export__message" role="alert">下载已过期，请重新生成。</span>;
     if (stalled) return <span className="submission-export__message">任务仍在生成中，自动刷新已暂停。</span>;
@@ -1711,7 +1824,7 @@ function items(data) { return Array.isArray(data) ? data : data?.items || []; }
 // 导出任务类型展示名：submission=单份问卷（提交详情发起），dashboard=数据看板，submissions=提交汇总
 function exportKindLabel(kind) { return ({ submission: "单份问卷", dashboard: "数据看板", submissions: "提交记录" })[kind] || "提交记录"; }
 // 导出失败短提示（列表行内展示；稳定业务码映射，未知码显示通用“导出失败”）
-const EXPORT_FAILURE_HINTS = { EXPORT_SUBMISSION_SCORES_MISSING: "缺少可导出的得分数据", EXPORT_SUBMISSION_NOT_FOUND: "提交超出数据范围", EXPORT_SUBMISSION_REQUIRED: "任务未绑定提交", EXPORT_COS_NOT_CONFIGURED: "文件服务未配置" };
+const EXPORT_FAILURE_HINTS = { EXPORT_SUBMISSION_SCORES_MISSING: "缺少可导出的得分数据", EXPORT_SUBMISSION_NOT_FOUND: "提交超出数据范围", EXPORT_SUBMISSION_REQUIRED: "任务未绑定提交", EXPORT_COS_NOT_CONFIGURED: "文件服务未配置", SCOPE_FORBIDDEN: "数据范围已变更", EXPORT_DOWNLOAD_UNAVAILABLE: "下载链接不可用" };
 function exportFailureHint(code) { return EXPORT_FAILURE_HINTS[code] || "导出失败"; }
 function roleLabel(role) { return ({ super_admin: "超级管理员", auditor: "审计员", operations_admin: "运营管理员", reviewer: "复核人员", store_manager: "门店负责人" })[role] || "管理员"; }
 function categoryLabel(category) { return ({ environment: "环境卫生", service: "为客服务", product: "产品品质" })[category] || "问卷题目"; }
@@ -1795,25 +1908,9 @@ function ExtendDialog({ assignment, onClose, onDone, setToast }) {
     )}
   </>;
 }
-function askExemption(ask, assignment) {
-  ask({ title: "创建单次打卡豁免？", description: "豁免最长 30 分钟，并会在首次开始问卷时自动消费。", success: "单次打卡豁免已创建", path: API.admin.exemptions(assignment.id), confirmLabel: "创建豁免", fields: [{ name: "reason", label: "打卡豁免原因", type: "textarea", required: true }], build: (values) => ({ assignmentRevision: assignment.revision, reason: values.reason.trim(), validForMinutes: 30 }) });
+function askExemption(ask, assignment, onSuccess) {
+  ask({ title: "创建单次打卡豁免？", description: "豁免最长 30 分钟，并会在首次开始问卷时自动消费。", success: "单次打卡豁免已创建", onSuccess, path: API.admin.exemptions(assignment.id), confirmLabel: "创建豁免", fields: [{ name: "reason", label: "打卡豁免原因", type: "textarea", required: true }], build: (values) => ({ assignmentRevision: assignment.revision, reason: values.reason.trim(), validForMinutes: 30 }) });
 }
-function askRevokeExemption(ask, assignment) {
-  ask({ title: "撤销这次打卡豁免？", description: "撤销后探店员需重新完成到店打卡。", danger: true, success: "打卡豁免已撤销", path: API.admin.revokeExemption(assignment.id, assignment.activeExemption.id), confirmLabel: "撤销豁免", fields: [{ name: "reason", label: "撤销原因", type: "textarea", required: true }], build: (values) => ({ revision: assignment.activeExemption.revision, reason: values.reason.trim() }) });
-}
-// 表格行“更多”菜单：收拢低频与危险操作，点击行外自动关闭。
-function RowMenu({ items }) {
-  const [open, setOpen] = useState(false);
-  useEffect(() => {
-    if (!open) return undefined;
-    // 点击菜单内部不关闭（否则 mousedown 冒泡会先卸载菜单项、onClick 永远不触发），点击行外才关闭。
-    const close = (event) => { if (!event.target.closest?.(".row-menu")) setOpen(false); };
-    document.addEventListener("mousedown", close);
-    return () => document.removeEventListener("mousedown", close);
-  }, [open]);
-  if (!items.length) return null;
-  return <div className="row-menu">
-    <button className="row-menu__trigger" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen((value) => !value)}>更多<CaretDown size={13} /></button>
-    {open ? <div className="row-menu__list" role="menu">{items.map((item) => <button key={item.label} role="menuitem" className={item.danger ? "is-danger" : ""} onClick={() => { setOpen(false); item.onClick(); }}>{item.label}</button>)}</div> : null}
-  </div>;
+function askRevokeExemption(ask, assignment, onSuccess) {
+  ask({ title: "撤销这次打卡豁免？", description: "撤销后探店员需重新完成到店打卡。", danger: true, success: "打卡豁免已撤销", onSuccess, path: API.admin.revokeExemption(assignment.id, assignment.activeExemption.id), confirmLabel: "撤销豁免", fields: [{ name: "reason", label: "撤销原因", type: "textarea", required: true }], build: (values) => ({ revision: assignment.activeExemption.revision, reason: values.reason.trim() }) });
 }

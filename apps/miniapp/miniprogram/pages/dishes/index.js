@@ -23,6 +23,9 @@ const RECEIPT_STATUS_LABELS = { uploading: "上传中", ready: "上传完成", f
 // 闪光点有界上限（与服务端 contracts HIGHLIGHT_ENTRY_LIMIT/HIGHLIGHT_PHOTO_LIMIT 对齐）。
 const HIGHLIGHT_ENTRY_LIMIT = 5;
 const HIGHLIGHT_PHOTO_LIMIT = 4;
+// OCR 轮询上限：前 4 次 1/2/3/5 秒，之后按 5 秒夹紧（nextPollDelay），60 次约 291 秒；
+// 服务端任务长期不终结时停止轮询，转为可恢复错误由用户手动「恢复识别」，避免页面无限轮询。
+const OCR_POLL_MAX_ATTEMPTS = 60;
 // 待传闪光点照片的临时文件缓存（条目 id → [clientFileId]，页面实例级；persistLocal 已脱敏）。
 
 Page({
@@ -77,7 +80,8 @@ Page({
       if (result.attempt.id !== this.routeMeta.attemptId || result.questionnaireVersion.id !== this.routeMeta.questionnaireVersionId) throw new Error("问卷信息已更新，请从任务详情重新进入");
       if (["submitting", "processing", "submitted"].includes(result.attempt.status)) return this.closeSubmitted();
       const missing = firstIncompleteQuestion(result.questions, result.answers || {});
-      if (missing) { wx.showToast({ title: `请先完成第 ${missing.number} 题`, icon: "none", duration: 3000 }); this.routeToSurvey(true); return; }
+      // 缺题回跳携该题真实分类：服务端分类已动态化，固定 product 会让用户落到错误分类。
+      if (missing) { wx.showToast({ title: `请先完成第 ${missing.number} 题`, icon: "none", duration: 3000 }); this.routeToSurvey(true, missing.category); return; }
 
       const meta = { ...this.routeMeta, revision: result.attempt.revision };
       const local = getLocalDraft(meta);
@@ -369,6 +373,15 @@ Page({
     if (current) wx.previewImage({ current, urls });
   },
 
+  // 闪光点照片独立预览：只取当前条目自己的已存/待传照片，混入小票列表会错显无关图片。
+  previewHighlight(event) {
+    const { id, url } = event.currentTarget.dataset;
+    if (!url) return;
+    const entry = this.data.highlights.find((item) => item.id === id);
+    const urls = [...((entry?.photos || []).map((photo) => photo.previewUrl)), ...((entry?.pending || []).map((item) => item.localPath))].filter(Boolean);
+    wx.previewImage({ current: url, urls });
+  },
+
   deleteReceipt(event) {
     const attachment = this.data.receipts.find((item) => item.id === event.currentTarget.dataset.id);
     if (!attachment?.canDelete || this.data.receiptBusy) return;
@@ -421,6 +434,7 @@ Page({
   scheduleOcrPoll(attempt) {
     this.stopOcrPolling();
     if (!this.pageVisible || !this.recovery?.jobId) return;
+    if (attempt >= OCR_POLL_MAX_ATTEMPTS) { this.setData({ ocrError: "识别时间较长，请稍后点击恢复识别" }); return; }
     this.ocrTimer = setTimeout(async () => {
       if (!this.pageVisible) return;
       try {
@@ -502,12 +516,12 @@ Page({
 
   // 常规保存过滤完全空白条目（默认空白编辑器被忽略、零条可提交）；
   // 传图前保存用 includeIds 强制带上目标条目（此刻它文字为空且无照片，但必须先落库）。
+  // 零条也必须下发 { highlights: [] }：整组替换语义下这是「清空」的唯一表达，跳过会让旧条目复活。
   async persistHighlightsToServer(options = {}) {
     const includeIds = options.includeIds || [];
     const payload = this.data.highlights
       .filter((entry) => (entry.text || "").trim() || (entry.photos || []).length || (entry.pending || []).length || includeIds.includes(entry.id))
       .map((entry) => ({ id: entry.id, text: (entry.text || "").trim() }));
-    if (!payload.length) return null;
     const saved = await saveOtherRecords(this.routeMeta.attemptId, { highlights: payload, revision: this.routeMeta.revision });
     this.updateRevision(saved.revision);
     this.setData({ highlights: this.data.highlights.map((entry) => ({ ...entry, persisted: payload.some((item) => item.id === entry.id) })) });
@@ -697,9 +711,9 @@ Page({
   setReceiptState(receipts) { this.setData({ receipts: receipts.map(projectReceipt) }); this.refreshReceiptProjection(); },
   refreshReceiptProjection() { const readyCount = readyReceiptCount(this.data.receipts); this.setData({ readyCount, canAddReceipt: occupiedReceiptCount(this.data.receipts, this.data.pendingReceipts) < 9 }); },
   updateRevision(revision) { if (!Number.isInteger(revision)) return; this.routeMeta = { ...this.routeMeta, revision }; this.setData({ meta: this.routeMeta }); },
-  // 返回问卷：仅当紧邻父页确为同任务问卷才原生返回（问卄件仍存活，分类不丢）；
-  // 直达进入/无关栈不算证据，此时 redirectTo 携全量参数的规范问卷页（R40 固定 category=product）。
-  routeToSurvey(replace) { const url = `${routeUrl("/pages/survey/index", this.routeMeta)}&category=product&source=${this.source || ""}`; if (!replace && parentIsPage("pages/survey/index", { assignmentId: this.routeMeta.assignmentId, attemptId: this.routeMeta.attemptId })) wx.navigateBack(); else wx.redirectTo({ url }); },
+  // 返回问卷：仅当紧邻父页确为同任务问卷才原生返回（问卷页仍存活，分类不丢）；
+  // 直达进入/无关栈不算证据，此时 redirectTo 携全量参数的规范问卷页（缺题拦截传该题分类，其余默认 product）。
+  routeToSurvey(replace, category = "product") { const url = `${routeUrl("/pages/survey/index", this.routeMeta)}&category=${encodeURIComponent(category || "product")}&source=${this.source || ""}`; if (!replace && parentIsPage("pages/survey/index", { assignmentId: this.routeMeta.assignmentId, attemptId: this.routeMeta.attemptId })) wx.navigateBack(); else wx.redirectTo({ url }); },
   closeSubmitted() { wx.showToast({ title: "该问卷已关闭编辑", icon: "none" }); wx.redirectTo({ url: `/pages/task/index?assignmentId=${encodeURIComponent(this.routeMeta.assignmentId)}&source=${this.source || ""}` }); },
   onShow() { this.pageVisible = true; this.syncOcrEntry(); if (!this.data.loading && this.recovery?.jobId && !this.data.ocrView?.terminal) this.resumeOcr(); },
   onHide() { this.pageVisible = false; this.stopOcrPolling(); this.persistLocal(); },

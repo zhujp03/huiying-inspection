@@ -55,8 +55,9 @@ export default function SearchSelect({
 
   useEffect(() => {
     if (!open) return undefined;
-    // 点外关闭（mousedown 在组件外才关，组件内的按下交给 option 处理）
-    const close = (event) => { if (!event.target.closest?.(".search-select")) setOpen(false); };
+    // 点外关闭按本实例根节点判定（不能看全局 .search-select 类：同页多实例时，
+    // 点击另一个实例内部会被误认为「仍在本实例内」而互不关闭）。
+    const close = (event) => { if (!rootRef.current?.contains(event.target)) setOpen(false); };
     document.addEventListener("mousedown", close);
     return () => document.removeEventListener("mousedown", close);
   }, [open]);

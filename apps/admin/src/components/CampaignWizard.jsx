@@ -33,6 +33,8 @@ function matchOption(query, ...fields) {
 function localValue(value) {
   if (!value) return "";
   const date = new Date(value);
+  // 非法日期不得进入格式化：toISOString 会对 Invalid Date 抛 RangeError 并炸掉整个向导。
+  if (Number.isNaN(date.getTime())) return "";
   const offset = date.getTimezoneOffset() * 60000;
   return new Date(date.getTime() - offset).toISOString();
 }
@@ -204,13 +206,17 @@ export function CampaignWizard({ campaign, step: stepProp = 1, returnTo = "list"
   const buildCampaignPayload = () => {
     if (!form.visitStartDate || !form.visitEndDate || !form.visitStartTime || !form.visitEndTime) return { error: "请填写探店日期和探店时间段" };
     const window = campaignWindow();
+    // 日期/时间串可能来自手填或旧数据：先校验可解析，避免 Invalid Date 比较与 toISOString 抛错。
+    if (!window.start || !window.due || Number.isNaN(window.start.getTime()) || Number.isNaN(window.due.getTime())) return { error: "请填写探店日期和探店时间段" };
     if (window.start >= window.due) return { error: "探店结束必须晚于探店开始" };
     if (!form.questionnaireDeadlineAt) return { error: "请选择问卷最终截止时间" };
+    const deadline = new Date(form.questionnaireDeadlineAt);
+    if (Number.isNaN(deadline.getTime())) return { error: "请选择问卷最终截止时间" };
     const payload = {
       name: form.name.trim(), storeId: form.storeId,
       startsAt: window.start.toISOString(),
       dueAt: window.due.toISOString(),
-      questionnaireDeadlineAt: new Date(form.questionnaireDeadlineAt).toISOString(),
+      questionnaireDeadlineAt: deadline.toISOString(),
       commonInstruction: form.commonInstruction,
       ...(editing ? { revision: campaignState.revision } : {}),
     };
@@ -252,6 +258,7 @@ export function CampaignWizard({ campaign, step: stepProp = 1, returnTo = "list"
       seen.add(row.inspectorId);
       if (!row.questionnaireVersionId) return `${label}：请选择问卷版本`;
       if (!row.startsAt || !row.dueAt) return `${label}：请填写个人执行时间`;
+      if (Number.isNaN(new Date(row.startsAt).getTime()) || Number.isNaN(new Date(row.dueAt).getTime())) return `${label}：请填写个人执行时间`;
       if (new Date(row.dueAt) <= new Date(row.startsAt)) return `${label}：个人截止时间必须晚于开始时间`;
       if (window.start && new Date(row.startsAt) < window.start) return `${label}：个人开始时间早于探店任务开始时间`;
       if (window.due && new Date(row.dueAt) > window.due) return `${label}：个人截止时间晚于探店任务截止时间`;
@@ -260,7 +267,7 @@ export function CampaignWizard({ campaign, step: stepProp = 1, returnTo = "list"
   };
   const putDishes = async (assignmentId, assignmentRevision, dishes) => {
     const items = dishes.filter((dish) => dish.plannedName.trim()).map((dish) => ({ plannedName: dish.plannedName.trim(), quantity: Number(dish.quantity) || 1, required: Boolean(dish.required), allowSubstitution: Boolean(dish.allowSubstitution) }));
-    await request(API.admin.dishRequirements(assignmentId), { method: "PUT", body: { revision: assignmentRevision, items } });
+    return request(API.admin.dishRequirements(assignmentId), { method: "PUT", body: { revision: assignmentRevision, items } });
   };
   const assignmentPayload = (row, campaignRevision) => ({
     inspectorId: row.inspectorId, questionnaireVersionId: row.questionnaireVersionId, taskType: row.taskType,
@@ -275,19 +282,31 @@ export function CampaignWizard({ campaign, step: stepProp = 1, returnTo = "list"
     setBusy(true);
     try {
       let revision = campaignState.revision;
-      for (const row of removedRows) {
+      for (const row of [...removedRows]) {
         await request(API.admin.assignment(row.id), { method: "DELETE", body: { revision: row.revision } });
         revision += 1;
+        // 单条删除成功即同步本地状态：部分失败后重试不会再对同一条 DELETE（服务端已 404），
+        // 后续 POST 也拿得到最新的任务 revision（否则必然 409）。
+        setCampaignState((current) => ({ ...current, revision }));
+        setRemovedRows((current) => current.filter((item) => item.id !== row.id));
       }
       for (const row of rows) {
         // 只保存真变更行：改回基线的行不再提交（row.dirty 仅用于「已保存草稿」标记显示）。
         if (row.id && rowBusinessJson(row) === row.baseline) continue;
-        const payload = AssignmentUpsertSchema.parse(assignmentPayload(row, revision));
+        const parsed = AssignmentUpsertSchema.safeParse(assignmentPayload(row, revision));
+        if (!parsed.success) throw new Error(parsed.error.issues[0]?.message || "指派内容不完整，请检查后重试");
         const saved = row.id
-          ? await request(API.admin.assignment(row.id), { method: "PATCH", body: payload })
-          : await request(API.admin.campaignAssignments(campaignState.id), { method: "POST", body: payload });
+          ? await request(API.admin.assignment(row.id), { method: "PATCH", body: parsed.data })
+          : await request(API.admin.campaignAssignments(campaignState.id), { method: "POST", body: parsed.data });
         revision += 1;
-        await putDishes(saved.id, saved.revision, row.dishRequirements);
+        // 指派本体一落库就记下权威 id/revision 与任务 revision：菜品步骤失败后重试按新版本续跑，
+        // 不会拿旧 revision 重发 PATCH（409）或把已创建的行再次 POST。
+        setCampaignState((current) => ({ ...current, revision }));
+        setRows((current) => current.map((item) => item.key === row.key ? { ...item, id: saved.id, revision: saved.revision, status: saved.status ?? item.status } : item));
+        const dishesSaved = await putDishes(saved.id, saved.revision, row.dishRequirements);
+        revision += 1; // 菜品 PUT 同样推进任务 revision
+        setCampaignState((current) => ({ ...current, revision }));
+        setRows((current) => current.map((item) => item.key === row.key ? { ...item, revision: dishesSaved?.revision ?? saved.revision, baseline: rowBusinessJson(row), dirty: false } : item));
       }
       // 拉取权威详情：对齐任务 revision 与指派列表，避免向导内乐观锁漂移
       const fresh = await request(API.admin.campaign(campaignState.id), { schema: CampaignDetailSchema });
@@ -305,7 +324,11 @@ export function CampaignWizard({ campaign, step: stepProp = 1, returnTo = "list"
     if (rows.length === 0) blockers.push("尚未添加任何探店员指派");
     const overtCount = rows.filter((row) => row.taskType === "overt").length;
     if (overtCount > 0) blockers.push(`${overtCount} 位明察指派：发布仅支持暗访，请改为暗访或先保存草稿`);
-    if (campaign?.locationVerified === false) blockers.push("门店位置未校准，请先到门店管理校准位置");
+    // 以第 1 步当前选中门店的权威核验状态为准（换店后 campaign 上的旧值已不可用）；
+    // 门店不在已加载列表时回退详情快照。
+    const selectedStore = options.stores.find((store) => store.id === form.storeId);
+    const locationVerified = selectedStore?.locationVerified ?? campaign?.locationVerified;
+    if (locationVerified === false) blockers.push("门店位置未校准，请先到门店管理校准位置");
     return blockers;
   };
   const publish = async () => {

@@ -3,7 +3,8 @@
 //    查询参数（mode/assignmentId/attemptId 等）以 ? 附加，按 inventory §4.4 消费。
 // 2) 启动加载公共配置 loadPublicConfig()（services/public-config；失败 null 不重试，R12），
 //    经 context 供页面做门控（authSelfService，R13）与 captchaAppId 求值。
-// 3) 导航守卫：GUARDED 页（home/schedule/profile/location）无 approved 会话 → replace("/login")
+// 3) 导航守卫：GUARDED 业务页（home/schedule/profile/location/task/survey/issue/dishes/other）
+//    无 approved 会话 → 当前帧不挂载业务页并 replace("/login")
 //    （对齐小程序 requireApprovedSession 部署点，rules R02；会话在每次路由变化时重读 store/session）。
 // 4) 401 由页面捕获 BusinessError kind=session 后统一走 context.redirectToLogin()
 //    （services/adapters/http 已先行清会话，guards.handleUnauthorized，R05）。
@@ -25,7 +26,9 @@ import {
 
 const routes = pages.map((page) => page.route);
 const tabRoutes = new Set(pages.filter((page) => page.tabBar).map((page) => page.route));
-const GUARDED = new Set(["/home", "/schedule", "/profile", "/location"]);
+// 需登录的业务页：未 approved 会话一律先回登录（rules R02）。task/survey/issue/dishes/other
+// 此前可直接深链打开，会在无会话时渲染业务页并连发 401 请求。
+const GUARDED = new Set(["/home", "/schedule", "/profile", "/location", "/task", "/survey", "/issue", "/dishes", "/other"]);
 
 const parseHash = () => {
   const raw = window.location.hash.replace(/^#/, "") || "/login";
@@ -129,22 +132,24 @@ export default function App() {
     replace("/login");
   }, [replace]);
 
-  // 导航守卫（rules R02）：受守卫页每次路由变化时重读会话，无 approved 会话 → replace 登录页。
-  useEffect(() => {
-    if (!GUARDED.has(path)) return;
-    const verdict = requireApprovedSession(getSession());
-    if (!verdict.ok) replace(verdict.redirect);
-  }, [path, replace]);
-
   // 会话在每次渲染（路由变化 / context 更新）时重读，无全局订阅。
   const session = getSession();
+  // 导航守卫（rules R02）：判定放在渲染期——未登录时当前帧直接走登录页，不先挂载业务页。
+  // effect 只负责把 URL 换成登录页（replace），避免在渲染期产生导航副作用。
+  const guardVerdict = GUARDED.has(path) ? requireApprovedSession(session) : { ok: true };
+  useEffect(() => {
+    if (!guardVerdict.ok) replace(guardVerdict.redirect);
+  }, [guardVerdict.ok, guardVerdict.redirect, replace]);
+
   const contextValue = { publicConfig, session, navigate, back, replace, toast, redirectToLogin };
 
   const pageProps = { onNavigate: navigate };
   const businessKey = businessKeyOf(path, query);
+  // 守卫未通过时路由键置空：switch 落到 default 的登录页，而非业务页。
+  const routePath = guardVerdict.ok ? path : "";
 
   let content;
-  switch (path) {
+  switch (routePath) {
     case "/login":
       content = <LoginPage initialMode={query.get("mode") || ""} />;
       break;
@@ -188,13 +193,13 @@ export default function App() {
       content = <LoginPage initialMode="" />;
   }
 
-  const activeTab = tabs.includes(path.slice(1)) ? path.slice(1) : "";
+  const activeTab = tabs.includes(routePath.slice(1)) ? routePath.slice(1) : "";
 
   return (
     <AppContext.Provider value={contextValue}>
       <div className="app-shell">
         {content}
-        {tabRoutes.has(path) ? <TabBar active={activeTab} onNavigate={navigate} /> : null}
+        {tabRoutes.has(routePath) ? <TabBar active={activeTab} onNavigate={navigate} /> : null}
         <Toast message={toastState.message} visible={toastState.visible} />
       </div>
     </AppContext.Provider>

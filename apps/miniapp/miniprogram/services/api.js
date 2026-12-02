@@ -86,7 +86,10 @@ export function getDraft(attemptId) { return request({ url: API.drafts.byId(atte
 export function saveAnswer(attemptId, questionId, answer) { return request({ url: API.drafts.answer(attemptId, questionId), method: "PUT", data: answer, validate: assertRevision, dedupeKey: `answer:${attemptId}:${questionId}` }); }
 export function createEditSession(attemptId, questionId, payload) { return request({ url: API.drafts.editSessions(attemptId, questionId), method: "POST", data: payload, validate: assertEditSession }); }
 export function updateEditSession(attemptId, questionId, editSessionId, payload) { return request({ url: API.drafts.editSession(attemptId, questionId, editSessionId), method: "PATCH", data: payload }); }
-export function initEvidenceUpload(attemptId, questionId, editSessionId, payload) { return request({ url: API.drafts.evidenceUploads(attemptId, questionId, editSessionId), method: "POST", data: payload, validate: assertUploadInit }); }
+// 显式 dedupeKey 含本次上传链的 clientFileId：并发选择多张图片时各链 init 互不合并——
+// 默认按 URL 合并会把不同文件的 init 合成同一授权，第二张必然直传 413；同 clientFileId
+// 的真正重复点击仍会合并（保留防抖语义）。与 H5 services/drafts.js 对齐。
+export function initEvidenceUpload(attemptId, questionId, editSessionId, payload) { return request({ url: API.drafts.evidenceUploads(attemptId, questionId, editSessionId), method: "POST", data: payload, validate: assertUploadInit, dedupeKey: `evidence-init:${attemptId}:${questionId}:${editSessionId}:${payload.clientFileId}` }); }
 export function completeEvidenceUpload(attemptId, questionId, editSessionId, attachmentId, payload) { return request({ url: API.drafts.evidenceComplete(attemptId, questionId, editSessionId, attachmentId), method: "POST", data: payload }); }
 export function removeEvidence(attemptId, questionId, editSessionId, attachmentId) { return request({ url: API.drafts.evidence(attemptId, questionId, editSessionId, attachmentId), method: "DELETE" }); }
 export function confirmIssue(attemptId, questionId, editSessionId, payload) { return request({ url: API.drafts.confirmEdit(attemptId, questionId, editSessionId), method: "POST", data: payload }); }

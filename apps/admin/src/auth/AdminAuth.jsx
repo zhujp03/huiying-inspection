@@ -50,9 +50,12 @@ export function AdminAuthProvider({ children }) {
   }, [restoreAttempt]);
 
   const login = useCallback(async (credentials) => {
-    const { controller } = beginAuthOp();
+    const { seq, controller } = beginAuthOp();
     const body = AdminLoginRequestSchema.parse(credentials);
     const result = await request(API.auth.adminLogin, { method: "POST", body, schema: AdminSessionSchema, signal: controller.signal });
+    // 并发登录/登出竞态：响应回来时认证意图已被更新的一次取代，则放弃写入登录态，
+    // 避免迟到的旧登录串号覆盖新会话（序号推进由 client 的认证代际同样保护）。
+    if (authOpRef.current.seq !== seq) return;
     // client 侧已在登录成功响应时推进认证代际（以服务端 cookie 变化为准，不等渲染）；
     // 这里再推进一次保持语义显式：此后旧会话的迟到 401/403 一律视为 stale。
     notifyAuthChange();

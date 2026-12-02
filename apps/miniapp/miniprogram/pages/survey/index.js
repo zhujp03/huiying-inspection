@@ -130,14 +130,41 @@ Page({
     const previous = current;
     const answers = { ...this.data.answers, [id]: { answer: "scored", remark: "", attachments: [] } };
     this.setData({ answers, syncMessage: "正在保存…" }); saveLocalDraft(this.routeMeta, { answers }); this.project();
+    // 未落库前也算「待补发」：连点时前一题先成功也不得把含后一题乐观答案的草稿整体置已同步。
+    this.pendingResync.add(id);
+    await this.queueSave(id, previous);
+  },
+  // 串行保存队列：快速连点多题时逐个发送，后一次必须携带前一次返回的最新 revision，
+  // 否则并发携带同一旧 revision 必被服务端 409 拒绝并回滚掉其他题刚选的答案。
+  queueSave(id, previous) {
+    const save = () => this.persistAnswer(id, previous);
+    this.saveQueue = (this.saveQueue || Promise.resolve()).then(save, save);
+    return this.saveQueue;
+  },
+  async persistAnswer(id, previous) {
+    // 页面已卸载：本地草稿已先行保存（synced:false），重进问卷页会自动补发；
+    // 排队中的后续题不再发请求，避免卸载后回调继续 setData/toast。
+    if (this.unloaded) return;
     try {
       const result = await saveAnswer(this.routeMeta.attemptId, id, { answer: "scored", revision: this.routeMeta.revision });
       this.routeMeta = { ...this.routeMeta, revision: result.revision };
+      this.pendingResync.delete(id);
       // 无遗留待补发题才整体置已同步；有遗留仅推进已知 revision。
       if (this.pendingResync.size === 0) markDraftSynced(this.routeMeta, result.revision);
       else advanceDraftRevision(this.routeMeta, result.revision);
+      if (this.unloaded) return;
       this.setData({ meta: this.routeMeta, syncMessage: "已保存" });
-    } catch (error) { this.pendingResync.add(id); const reverted = { ...answers }; previous ? reverted[id] = previous : delete reverted[id]; this.setData({ answers: reverted, syncMessage: "保存失败，请重试" }); this.project(); wx.showToast({ title: error.message, icon: "none" }); }
+    } catch (error) {
+      this.pendingResync.add(id);
+      if (this.unloaded) return;
+      // 只回滚失败题：基于失败时的最新 answers，不用点击时的旧快照覆盖其他题。
+      const reverted = { ...this.data.answers };
+      if (previous) reverted[id] = previous;
+      else delete reverted[id];
+      this.setData({ answers: reverted, syncMessage: "保存失败，请重试" });
+      this.project();
+      wx.showToast({ title: error.message, icon: "none" });
+    }
   },
   issue(event) {
     const id = event.currentTarget.dataset.id;

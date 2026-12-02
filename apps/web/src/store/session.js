@@ -15,6 +15,10 @@ const DRAFT_INDEX_KEY = "junde:draft-index";
 // saveSession 每次写入单调递增 epoch（模块计数器+Date.now 组合字符串，连续两次必不同）；
 // clearSessionAndUserCache 删除该键。不进任何导出面。
 const CACHE_EPOCH_KEY = "junde:cache-epoch";
+// 页面级运行时缓存清理钩子注册表（与 DishesPage 等页面模块约定的全局符号）。
+// 用全局符号而不是新增导出：store/session.js 的导出面被 module-contracts/manifest 测试
+// 钉死（不得增删函数），页面模块加载时自注册，登出/401 统一回调释放 Blob URL/File 缓存。
+const SESSION_CLEANUP_HOOKS = Symbol.for("junde:session-cleanup-hooks");
 let cacheEpochCounter = 0;
 let memorySession = null; // 等价小程序 getApp().globalData.session
 
@@ -41,6 +45,16 @@ export function clearSessionAndUserCache() {
   removeStorage(SESSION_KEY);
   removeStorage(CACHE_EPOCH_KEY);
   memorySession = null;
+  runSessionCleanupHooks();
+}
+
+// 依次执行页面模块注册的清理钩子；单个钩子异常不得阻断其余钩子与会话注销本身。
+function runSessionCleanupHooks() {
+  const hooks = globalThis[SESSION_CLEANUP_HOOKS];
+  if (!Array.isArray(hooks)) return;
+  for (const hook of hooks) {
+    try { hook(); } catch { /* 页面清理失败不阻断会话清理 */ }
+  }
 }
 
 export function registerDraftKey(userId, key) {

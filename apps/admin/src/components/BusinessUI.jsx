@@ -219,6 +219,11 @@ export function FormDialog({ open, title, description, fields = [], initialValue
     return false;
   };
   const hasInvalid = fields.some(invalid);
+  // 用户一旦输入/离开字段即视为已交互：错误提示不再只等点击提交才出现。
+  const updateValue = (name, value) => {
+    setTouched(true);
+    setValues((current) => ({ ...current, [name]: value }));
+  };
   const submit = () => {
     if (hasInvalid) { setTouched(true); return; }
     onConfirm(values);
@@ -237,10 +242,14 @@ export function FormDialog({ open, title, description, fields = [], initialValue
               <label key={field.name} className="admin-field">
                 <span>{field.label}{field.required ? "（必填）" : ""}</span>
                 {field.type === "textarea"
-                  ? <textarea rows="3" value={values[field.name] || ""} placeholder={field.placeholder} disabled={pending} onChange={(event) => setValues((current) => ({ ...current, [field.name]: event.target.value }))} />
+                  ? <textarea rows="3" value={values[field.name] || ""} placeholder={field.placeholder} disabled={pending} onChange={(event) => updateValue(field.name, event.target.value)} onBlur={() => setTouched(true)} />
                   : field.type === "select"
-                    ? <select value={values[field.name] || ""} disabled={pending} onChange={(event) => setValues((current) => ({ ...current, [field.name]: event.target.value }))}>{(field.options || []).map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select>
-                    : <input type={field.type || "text"} value={values[field.name] || ""} placeholder={field.placeholder} disabled={pending} onChange={(event) => setValues((current) => ({ ...current, [field.name]: event.target.value }))} />}
+                    ? <select value={values[field.name] || ""} disabled={pending} onChange={(event) => updateValue(field.name, event.target.value)} onBlur={() => setTouched(true)}>
+                        {/* 无默认值的下拉必须显式给出占位选项：否则空值不匹配任何 option，界面看似已选中首项但校验永远失败。 */}
+                        {(field.options || []).some((option) => option.value === "") ? null : <option value="" disabled>请选择</option>}
+                        {(field.options || []).map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                      </select>
+                    : <input type={field.type || "text"} value={values[field.name] || ""} placeholder={field.placeholder} disabled={pending} onChange={(event) => updateValue(field.name, event.target.value)} onBlur={() => setTouched(true)} />}
                 {touched && invalid(field) ? <small className="form-dialog-error">{field.type === "datetime-local" ? "请选择有效时间" : `请填写${field.label}`}</small> : null}
               </label>
             ))}

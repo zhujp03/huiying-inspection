@@ -23,7 +23,15 @@ export function peekDraft(meta) {
 
 export function saveDraft(meta, patch) {
   const { userId, key } = identity(meta);
-  const next = { ...getDraft(meta), ...patch, revision: meta.revision, synced: false, savedAt: new Date().toISOString() };
+  const stored = wx.getStorageSync(key);
+  // revision 已前进时 getDraft 返回空默认值；receiptRecovery/highlights 由其他照片页维护，
+  // 问卷页保存答案或其他字段时不得把它们清掉（重进问卷页/菜品页仍要能继续恢复与上传）。
+  const carried = {};
+  if (stored && typeof stored === "object") {
+    if (Array.isArray(stored.highlights)) carried.highlights = stored.highlights;
+    if (stored.receiptRecovery && typeof stored.receiptRecovery === "object" && !Array.isArray(stored.receiptRecovery)) carried.receiptRecovery = stored.receiptRecovery;
+  }
+  const next = { ...getDraft(meta), ...carried, ...patch, revision: meta.revision, synced: false, savedAt: new Date().toISOString() };
   wx.setStorageSync(key, next);
   registerDraftKey(userId, key);
   return next;

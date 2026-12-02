@@ -21,6 +21,10 @@ import { computeSurveyScore, secureUuid } from "../utils/business.js";
 import { formatSubmittedAt } from "../utils/presentation.js";
 import { navEntryIsPage, sanitizeTaskSource } from "../router/nav-history.js";
 
+// R81：processing 轮询上限（2500ms × 12 ≈ 30s）。超过后停止自动轮询，保留 token 转可手动重试，
+// 避免后端长期 processing 时页面无限请求。
+const POLL_MAX_ATTEMPTS = 12;
+
 // hash 路由查询参数（Web 适配：页面自读，等价 miniapp onLoad(options)）。
 function routeQuery() {
   const raw = String((typeof window !== "undefined" ? window.location.hash : "") || "").replace(/^#/, "");
@@ -51,6 +55,7 @@ export function OtherPage() {
   const assignmentRevisionRef = useRef(null);
   const submitTokenRef = useRef(null);
   const pollTimerRef = useRef(null);
+  const pollAttemptsRef = useRef(0);
   const dirtyRef = useRef(false);
   const unloadedRef = useRef(false);
 
@@ -177,6 +182,7 @@ export function OtherPage() {
       clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
     }
+    pollAttemptsRef.current = 0;
     // R85：清本地草稿 + 清脏 + 成功终态页。
     clearDraft(routeMetaRef.current);
     dirtyRef.current = false;
@@ -255,6 +261,7 @@ export function OtherPage() {
   const submit = async () => {
     if (locked()) return;
     if (!requireFreshAssignment()) return;
+    pollAttemptsRef.current = 0; // 新一轮提交重新获得完整轮询预算
     // R79：无 token 生成一次性提交 token（生成失败中止）。
     if (!submitTokenRef.current) {
       try {
@@ -288,14 +295,30 @@ export function OtherPage() {
     }
   };
 
-  // R81：2500ms 后同 token 重查提交结果。
+  // R81：2500ms 后同 token 重查提交结果；超过 POLL_MAX_ATTEMPTS 停止自动轮询（保留 token 可手动重试）。
   const poll = () => {
     if (pollTimerRef.current) clearTimeout(pollTimerRef.current);
+    if (pollAttemptsRef.current >= POLL_MAX_ATTEMPTS) {
+      pollTimerRef.current = null;
+      pollAttemptsRef.current = 0;
+      setSubmitState("retryable_failed");
+      setMessage("提交结果确认超时，可以重试提交");
+      return;
+    }
+    pollAttemptsRef.current += 1;
     pollTimerRef.current = setTimeout(() => submitWithExistingToken(), 2500);
   };
 
   const retrySubmit = () => {
-    if (latestRef.current.submitState === "retryable_failed" || latestRef.current.submitState === "processing") submitWithExistingToken();
+    if (latestRef.current.submitState === "retryable_failed" || latestRef.current.submitState === "processing") {
+      // 手动重试先清在途轮询：否则旧定时器与手动请求同时到达，同 token 会双发。
+      if (pollTimerRef.current) {
+        clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+      pollAttemptsRef.current = 0;
+      submitWithExistingToken();
+    }
   };
 
   // ---------- 返回与提交确认（R80，应用内弹窗 + 得分预览） ----------
@@ -328,11 +351,11 @@ export function OtherPage() {
         confirmScoreRef.current = score;
         setConfirmScore(score);
       }
-    } catch {
-      if (!unloadedRef.current) {
-        confirmScoreRef.current = null;
-        setConfirmScore(null); // 拉取失败保持「无法计算」占位（确认保持禁用）
-      }
+    } catch (scoreError) {
+      if (unloadedRef.current) return;
+      if (handleSessionError(scoreError)) return; // 401 走既有清会话 + redirectToLogin
+      confirmScoreRef.current = null;
+      setConfirmScore(null); // 拉取失败保持「无法计算」占位（确认保持禁用）
     }
   };
 
@@ -366,6 +389,12 @@ export function OtherPage() {
     if (locked()) return;
     // 重试路径：有 token 的可重试失败直接重放，跳过确认弹窗。
     if (latestRef.current.submitState === "retryable_failed" && submitTokenRef.current) {
+      // 与 retrySubmit 同规则：先清在途轮询并复位预算，避免旧定时器叠加手动请求。
+      if (pollTimerRef.current) {
+        clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+      pollAttemptsRef.current = 0;
       await submitWithExistingToken();
       return;
     }

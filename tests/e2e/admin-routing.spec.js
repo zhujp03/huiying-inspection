@@ -26,7 +26,8 @@ test("菜单点击产生独立 pathname 并保持导航高亮", async ({ page })
   await login(page);
   for (const [label, path] of MENU_PAGES) {
     await page.getByRole("button", { name: label }).click();
-    await expect(page).toHaveURL(`http://127.0.0.1:4174${path}`);
+    // 端口由 ADMIN_PORT 决定（并行任务使用不同端口）：origin 取当前页面，只钉死 pathname。
+    await expect(page).toHaveURL(`${new URL(page.url()).origin}${path}`);
     await expect(page.locator(".admin-sidebar").getByRole("button", { name: label })).toHaveClass(/is-active/);
   }
 });

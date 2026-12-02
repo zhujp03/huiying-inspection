@@ -3,6 +3,11 @@ import { clearDraft, getDraft as getLocalDraft, markDraftSynced, saveDraft as sa
 import { backToParentOrRedirect, sanitizeSource } from "../../utils/navigation.js";
 import { computeSurveyScore } from "../../utils/scoring.js";
 import { secureUuid } from "../../utils/business.js";
+import { formatSubmittedAt } from "../../utils/presentation.js";
+
+// processing 自动轮询上限：服务端长期停留在 processing 时不能无限轮询，
+// 达到上限转可重试失败态（保留 submitToken 幂等重放）。
+const MAX_POLL_ATTEMPTS = 20;
 
 // 2026-10 变更：闪光点编辑移至第二步（dishes 其他照片页），本页只保留「其他建议」与提交；
 // 提交前的不可逆确认改为自定义 WXML 弹窗（不再 wx.showModal），展示当前问卷得分百分比
@@ -26,6 +31,8 @@ Page({
   },
 
   async onLoad(options) {
+    this.unloaded = false;
+    this.pollAttempts = 0;
     this.setData(navigationMetrics());
     if (!options.assignmentId || !options.attemptId || !options.questionnaireVersionId) {
       this.setData({ loading: false, message: "未找到当前问卷，请从任务详情重新进入" });
@@ -43,15 +50,18 @@ Page({
   },
 
   async load() {
+    if (this.unloaded) return;
     this.setData({ loading: true, message: "" });
     try {
       const assignment = await getAssignment(this.routeMeta.assignmentId);
+      if (this.unloaded) return;
       if (assignment.status === "submitted") {
         wx.showToast({ title: "该任务已提交", icon: "none" });
         wx.redirectTo({ url: `/pages/task/index?assignmentId=${encodeURIComponent(this.routeMeta.assignmentId)}&source=${this.source || ""}` });
         return;
       }
       const result = await getDraft(this.routeMeta.attemptId);
+      if (this.unloaded) return;
       if (result.attempt.id !== this.routeMeta.attemptId || result.questionnaireVersion.id !== this.routeMeta.questionnaireVersionId) {
         throw new Error("问卷信息已更新，请从任务详情重新进入");
       }
@@ -78,10 +88,11 @@ Page({
         suggestion: records.suggestion || "",
         submitState: "draft",
         message: result.attempt.status === "failed" ? "上次提交未完成，请检查内容后重新提交" : "",
-        submittedAt: result.attempt.submittedAt || "",
+        submittedAt: result.attempt.submittedAt ? formatSubmittedAt(result.attempt.submittedAt) : "",
         loading: false,
       });
     } catch (error) {
+      if (this.unloaded) return;
       this.setData({ message: error.message, loading: false });
     }
   },
@@ -104,9 +115,9 @@ Page({
   // 返回其他照片：仅当紧邻父页确为同任务其他照片页才原生返回；直达进入/无关栈不算证据，
   // 此时 redirectTo 携全量参数的规范页，绝不落到无关任务或退出小程序。
   async back() {
-    if (this.locked()) return;
+    if (this.unloaded || this.locked()) return;
     const saved = await this.saveRecords();
-    if (!saved) return;
+    if (this.unloaded || !saved) return;
     backToParentOrRedirect({
       parentRoute: "pages/dishes/index",
       meta: { assignmentId: this.routeMeta.assignmentId, attemptId: this.routeMeta.attemptId },
@@ -129,8 +140,10 @@ Page({
   // 计算百分比；拉取失败/0 满分/作答缺失 → confirmScore=null，弹窗禁用确认并给出
   // 「重新获取得分」可恢复入口（绝不虚构 100%）。取消后编辑全部保留。
   async fetchConfirmScore() {
+    if (this.unloaded) return;
     try {
       const result = await getDraft(this.routeMeta.attemptId);
+      if (this.unloaded) return;
       if (result.attempt.id !== this.routeMeta.attemptId) return;
       const score = computeSurveyScore(result.questions, result.answers || {});
       this.setData({ confirmScore: score || null });
@@ -138,8 +151,9 @@ Page({
   },
 
   async openConfirmModal() {
+    if (this.unloaded) return;
     const saved = await this.saveRecords();
-    if (!saved) return;
+    if (this.unloaded || !saved) return;
     this.confirmGuard = false; // 同步 guard：防 setData 批量提交前的重复确认点击
     this.setData({ confirmOpen: true, confirmScore: null });
     await this.fetchConfirmScore();
@@ -165,7 +179,7 @@ Page({
   },
 
   async saveRecords() {
-    if (this.data.saving) return null;
+    if (this.unloaded || this.data.saving) return null;
     const suggestion = this.data.suggestion.trim();
     this.setData({ saving: true, message: "" });
     saveLocalDraft(this.routeMeta, { suggestion });
@@ -173,6 +187,7 @@ Page({
       // 只写建议：闪光点由第二步编辑与持久化，此处不带 highlights/suggestion 以外的键，
       // 服务端按「键缺省不改动」语义保留第二步已保存的闪光点。
       const saved = await saveOtherRecords(this.routeMeta.attemptId, { suggestion, revision: this.routeMeta.revision });
+      if (this.unloaded) return null;
       const meta = { ...this.routeMeta, revision: saved.revision };
       markDraftSynced(meta, saved.revision);
       this.routeMeta = meta;
@@ -181,11 +196,12 @@ Page({
       this.setData({ meta, suggestion });
       return saved;
     } catch (error) {
+      if (this.unloaded) return null;
       this.setData({ message: `${error.message}，请重试` });
       wx.showToast({ title: error.message, icon: "none", duration: 3000 });
       return null;
     } finally {
-      this.setData({ saving: false });
+      if (!this.unloaded) this.setData({ saving: false });
     }
   },
 
@@ -220,12 +236,13 @@ Page({
   },
 
   async submit() {
-    if (this.locked()) return;
+    if (this.unloaded || this.locked()) return;
     if (!this.requireFreshAssignment()) return;
     if (!this.submitToken) {
       try { this.submitToken = secureUuid(); }
       catch { this.setData({ message: "当前环境不支持安全提交，请升级微信后重试" }); return; }
     }
+    this.pollAttempts = 0;
     this.setData({ submitState: "submitting", message: "正在安全提交，请勿关闭页面" });
     try {
       const result = await submitQuestionnaire(this.routeMeta.attemptId, {
@@ -233,6 +250,7 @@ Page({
         assignmentRevision: this.assignmentRevision,
         confirmation: true,
       });
+      if (this.unloaded) return;
       if (result.status === "processing") {
         this.setData({ submitState: "processing", message: "问卷正在处理，请稍候" });
         this.poll();
@@ -240,15 +258,23 @@ Page({
       }
       this.complete(result);
     } catch (error) {
+      if (this.unloaded) return;
       this.handleSubmitError(error);
     }
   },
 
   async retrySubmit() {
-    if (this.data.submitState === "retryable_failed" || this.data.submitState === "processing") await this.submitWithExistingToken();
+    if (this.unloaded) return;
+    if (this.data.submitState === "retryable_failed" || this.data.submitState === "processing") {
+      // 手动重试重新计数：自动轮询次数用尽后仍允许用户主动续轮询。
+      this.pollAttempts = 0;
+      await this.submitWithExistingToken();
+    }
   },
 
   async submitWithExistingToken() {
+    clearTimeout(this.pollTimer);
+    if (this.unloaded) return;
     if (!this.submitToken) { this.setData({ submitState: "draft" }); return; }
     if (!this.requireFreshAssignment()) return;
     this.setData({ submitState: "submitting", message: "正在确认提交结果…" });
@@ -258,17 +284,26 @@ Page({
         assignmentRevision: this.assignmentRevision,
         confirmation: true,
       });
+      if (this.unloaded) return;
       if (result.status === "processing") {
         this.setData({ submitState: "processing", message: "问卷正在处理，请稍候" });
         this.poll();
       } else this.complete(result);
     } catch (error) {
+      if (this.unloaded) return;
       this.handleSubmitError(error);
     }
   },
 
   poll() {
     clearTimeout(this.pollTimer);
+    if (this.unloaded) return;
+    this.pollAttempts = (this.pollAttempts || 0) + 1;
+    if (this.pollAttempts >= MAX_POLL_ATTEMPTS) {
+      // 上限后停在可重试失败态：保留 token，用户可幂等重放，不再自动轮询。
+      this.setData({ submitState: "retryable_failed", message: "提交处理时间过长，请重试提交" });
+      return;
+    }
     this.pollTimer = setTimeout(() => this.submitWithExistingToken(), 2500);
   },
 
@@ -276,7 +311,7 @@ Page({
     clearTimeout(this.pollTimer);
     clearDraft(this.routeMeta);
     this.dirty = false;
-    this.setData({ submitState: "submitted", submittedAt: result.submittedAt || "", message: "提交成功", confirmOpen: false });
+    this.setData({ submitState: "submitted", submittedAt: result.submittedAt ? formatSubmittedAt(result.submittedAt) : "", message: "提交成功", confirmOpen: false });
   },
 
   locked() { return ["submitting", "processing", "submitted"].includes(this.data.submitState); },
@@ -287,6 +322,7 @@ Page({
   },
 
   onUnload() {
+    this.unloaded = true;
     clearTimeout(this.pollTimer);
     if (this.dirty && this.data.submitState !== "submitted") this.persistLocal();
   },

@@ -299,6 +299,10 @@ export function LoginPage({ initialMode = "" }) {
   });
 
   const sendRegisterCode = () => {
+    if (!username.trim()) {
+      toast("请输入用户名"); // 注册必填用户名，空值不得进入发码链路
+      return;
+    }
     if (!/^1\d{10}$/.test(phone)) {
       toast("请输入正确的手机号"); // R20
       return;
@@ -464,7 +468,7 @@ export function LoginPage({ initialMode = "" }) {
                     <Field label="手机号" required>
                       <TextInput type="tel" maxLength={11} placeholder="请输入手机号" value={phone} onChange={(event) => setPhone(event.target.value)} />
                     </Field>
-                    {mode !== "forgot" ? (
+                    {mode === "register" ? (
                       <Field label="用户名" required>
                         <TextInput placeholder="请输入用户名" value={username} onChange={(event) => setUsername(event.target.value)} />
                       </Field>

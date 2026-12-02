@@ -42,9 +42,10 @@ function installWx(routes = []) {
     request: (options) => {
       requests.push({ url: options.url, method: options.method, data: options.data });
       const route = routes.find((entry) => options.url.includes(entry.match) && options.method === entry.method);
-      if (!route) return options.success({ statusCode: 200, data: {} });
-      if (route.defer) { pending.push({ route, options }); return; }
+      if (!route) { options.success({ statusCode: 200, data: {} }); return {}; }
+      if (route.defer) { pending.push({ route, options }); return {}; }
       options.success({ statusCode: route.status || 200, data: typeof route.body === "function" ? route.body(options) : route.body });
+      return {};
     },
     uploadFile: (options) => { options.success({ statusCode: 200, header: { ETag: "etag-1" } }); return { onProgressUpdate() {} }; },
     showToast: vi.fn(),
@@ -292,5 +293,126 @@ describe("WXML/JS 静态契约（提示文案 / 就地校验绑定 / 禁词护�
   it("WXML 不含用户可见工程禁词（与 frontend-contract 同规则）", () => {
     const forbidden = [/\/api\//i, /HTTP\s*\d/i, /assignment[_ ]?id/i, /attempt[_ ]?id/i, /storage[_ ]?key/i, /stack\s*trace/i, /409\s*Conflict/i, /submit\s*token/i, /revision/i];
     for (const pattern of forbidden) expect(pattern.test(wxml)).toBe(false);
+  });
+});
+
+describe("question.evidence 缺失时的安全读取", () => {
+  afterEach(() => { delete globalThis.wx; delete globalThis.getApp; delete globalThis.Page; delete globalThis.getCurrentPages; });
+
+  it("onLoad 遇到无 evidence 的题目不报错，正常进入编辑页", async () => {
+    let pageConfig;
+    globalThis.Page = (config) => { pageConfig = config; };
+    await import("../../apps/miniapp/miniprogram/pages/issue/index.js?parity-safe-load");
+    installWx([
+      { match: "/questionnaire", method: "GET", body: { attempt: { id: "attempt-1", revision: 2 }, questionnaireVersion: { id: "qv-1" }, questions: [{ id: "q-1", number: 1, text: "问题记录" }], answers: {} } },
+      { match: "/edit-sessions", method: "POST", body: { id: "edit-1", status: "open", draftIssueRemark: "", activeAttachments: [] } },
+    ]);
+    const context = makeContext(pageConfig, mergeData(pageConfig), {});
+    await pageConfig.onLoad.call(context, onLoadOptions);
+    await flush();
+    expect(context.data.loading).toBe(false);
+    expect(context.data.error).toBe("");
+    expect(context.data.editSessionId).toBe("edit-1");
+  });
+
+  it("chooseImage 在无 evidence 时按默认上限 4 张选择，不抛错", async () => {
+    let pageConfig;
+    globalThis.Page = (config) => { pageConfig = config; };
+    await import("../../apps/miniapp/miniprogram/pages/issue/index.js?parity-safe-choose");
+    installWx();
+    globalThis.wx.chooseMedia = vi.fn();
+    const context = stagedContext(pageConfig, { question: { id: "q-1", type: "issue" }, images: [] });
+    expect(() => pageConfig.chooseImage.call(context)).not.toThrow();
+    expect(globalThis.wx.chooseMedia).toHaveBeenCalledWith(expect.objectContaining({ count: 4, mediaType: ["image"] }));
+  });
+
+  it("save 在无 evidence 时不因读取 audioRequired 抛错", async () => {
+    let pageConfig;
+    globalThis.Page = (config) => { pageConfig = config; };
+    await import("../../apps/miniapp/miniprogram/pages/issue/index.js?parity-safe-save");
+    const { requests } = installWx([
+      { match: "/confirm", method: "POST", body: {} },
+      { match: "/edit-sessions", method: "PATCH", body: {} },
+    ]);
+    globalThis.wx.navigateBack = vi.fn();
+    globalThis.getCurrentPages = () => [
+      { route: "pages/survey/index", options: { assignmentId: "assignment-1", attemptId: "attempt-1", questionnaireVersionId: "qv-1" } },
+      { route: "pages/issue/index", options: {} },
+    ];
+    // unscored 才进入 audioRequired 校验分支；remark 已由 stagedContext 预置，放行后应完成 PATCH + confirm。
+    const context = stagedContext(pageConfig, { question: { id: "q-1", type: "issue" }, target: "unscored" });
+    expect(context.data.remark.trim()).not.toBe("");
+    await expect(pageConfig.save.call(context)).resolves.toBeUndefined();
+    expect(requests.filter((request) => request.method === "PATCH")).toHaveLength(1);
+    expect(requests.filter((request) => request.method === "POST" && request.url.includes("/confirm"))).toHaveLength(1);
+  });
+
+  it("toggleRecord 在无 evidence 时按默认最长 10 秒启动录音，不抛错", async () => {
+    let pageConfig;
+    globalThis.Page = (config) => { pageConfig = config; };
+    await import("../../apps/miniapp/miniprogram/pages/issue/index.js?parity-safe-record");
+    installWx();
+    const recorder = { onStop: vi.fn(), onError: vi.fn(), start: vi.fn(), stop: vi.fn() };
+    globalThis.wx.getRecorderManager = () => recorder;
+    const context = stagedContext(pageConfig, { question: { id: "q-1", type: "issue" }, audios: [], recording: false });
+    expect(() => pageConfig.toggleRecord.call(context)).not.toThrow();
+    expect(recorder.start).toHaveBeenCalledWith({ duration: 10000, format: "mp3" });
+    expect(context.data.recording).toBe(true);
+  });
+});
+
+describe("save 连点防重：saving 期间不重复提交", () => {
+  afterEach(() => { delete globalThis.wx; delete globalThis.getApp; delete globalThis.Page; delete globalThis.getCurrentPages; });
+
+  it("两次同步点击只发出一次暂存与一次确认，只返回一次", async () => {
+    let pageConfig;
+    globalThis.Page = (config) => { pageConfig = config; };
+    await import("../../apps/miniapp/miniprogram/pages/issue/index.js?parity-save-once");
+    // 暂存请求挂起：重入若未被 save() 自身拦下，会排队等同一响应，不依赖 api.js 的 pending 去重来掩盖。
+    const { requests, pending } = installWx([
+      { match: "/confirm", method: "POST", body: {} },
+      { match: "/edit-sessions", method: "PATCH", body: {}, defer: true },
+    ]);
+    globalThis.wx.navigateBack = vi.fn();
+    globalThis.getCurrentPages = () => [
+      { route: "pages/survey/index", options: { assignmentId: "assignment-1", attemptId: "attempt-1", questionnaireVersionId: "qv-1" } },
+      { route: "pages/issue/index", options: {} },
+    ];
+    const context = stagedContext(pageConfig, { target: "scored" });
+    let secondDone = false;
+    const first = pageConfig.save.call(context);
+    const second = pageConfig.save.call(context).then(() => { secondDone = true; });
+    await flush();
+    // 暂存仍在途时第二次点击必须已返回（saving 守卫直接短路），否则 secondDone 仍为 false。
+    expect(pending).toHaveLength(1);
+    expect(secondDone).toBe(true);
+    pending[0].options.success({ statusCode: 200, data: {} });
+    await Promise.all([first, second]);
+    expect(requests.filter((request) => request.method === "PATCH")).toHaveLength(1);
+    expect(requests.filter((request) => request.method === "POST" && request.url.includes("/confirm"))).toHaveLength(1);
+    expect(globalThis.wx.navigateBack).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("上传失败项保留元数据，重试原样透传", () => {
+  afterEach(() => { delete globalThis.wx; delete globalThis.getApp; delete globalThis.Page; delete globalThis.getCurrentPages; });
+
+  it("音频 init 失败后仍保留 size 与 durationSeconds，重试请求携带完整元数据", async () => {
+    let pageConfig;
+    globalThis.Page = (config) => { pageConfig = config; };
+    await import("../../apps/miniapp/miniprogram/pages/issue/index.js?parity-retry-meta");
+    const { requests } = installWx(); // 无路由：init 响应 {} 过不了契约校验 → 失败项
+    const context = stagedContext(pageConfig, { audios: [] });
+    await pageConfig.stageFile.call(context, { type: "audio", path: "/tmp/a.mp3", size: 2048, durationSeconds: 5 });
+    await flush();
+    expect(context.data.audios).toHaveLength(1);
+    expect(context.data.audios[0]).toMatchObject({ status: "failed", size: 2048, durationSeconds: 5 });
+    pageConfig.retryUpload.call(context, { currentTarget: { dataset: { id: context.data.audios[0].id } } });
+    await flush();
+    await flush();
+    const initRequests = requests.filter((request) => request.url.includes("/evidence-uploads"));
+    expect(initRequests).toHaveLength(2);
+    expect(initRequests[1].data).toMatchObject({ type: "audio", sizeBytes: 2048, durationSeconds: 5 });
+    expect(context.data.audios[0]).toMatchObject({ status: "failed", size: 2048, durationSeconds: 5 });
   });
 });

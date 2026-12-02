@@ -100,7 +100,8 @@ function refreshCsrfToken(expectedOwner) {
 
 // 单飞探测当前 cookie 的真实身份（按 代际+归属 键控，新代际绝不复用被丢弃的旧探测）：
 // 401 可能针对的是已被其他标签/外部操作更换的旧凭证。探测结果三态：
-//   { id }   → cookie 仍有效（换人了或未失效）→ 该 401 按 stale 处理；
+//   { id }   → cookie 仍有效：由调用方比对 id 与发起请求的用户（同人=旧凭证 stale，
+//              换人=本标签旧会话失效并走重登）；
 //   null     → 确认匿名 → 维持过期恢复流；
 //   undefined→ 探测自身被栅栏丢弃（身份未知）→ 调用方必须按代际复核 fail closed。
 let meProbe = null; // { generation, owner, promise }
@@ -151,12 +152,25 @@ export async function request(path, options = {}) {
         throw error;
       }
       if (error.kind === "session" && path !== API.auth.me) {
-        // 401 核对当前 cookie 真实身份：仍有效（其他标签已换人登录）→ 按 stale 处理，
-        // 不遮罩新登录、不重放；确实匿名 → 维持可恢复的过期恢复流。
+        // 401 核对当前 cookie 真实身份：
+        //   current === null      → 确认匿名 → 维持可恢复的过期恢复流；
+        //   current.id !== owner  → cookie 已换人：本标签的旧会话必须失效并重登，
+        //                           绝不能吞成 stale（否则旧界面会继续以新身份落写入）；
+        //   current.id === owner  → cookie 仍是发起者本人，401 属旧凭证的迟到响应 → stale。
         const current = await probeCurrentUser();
         // 探测等待期间身份可能再次切换（新登录使本请求过期），或探测自身被栅栏丢弃（身份未知）：
         // 一律以最新代际复核后 fail closed，绝不把旧身份的 401 交给调用方触发过期遮罩。
-        if (readAuthGeneration() !== authGeneration || current === undefined || current) {
+        if (readAuthGeneration() !== authGeneration || current === undefined) {
+          error.stale = true;
+          error.kind = "stale";
+          throw error;
+        }
+        if (current && current.id !== requestOwner) {
+          error.code = "SESSION_OWNER_CHANGED";
+          error.kind = "session";
+          throw error;
+        }
+        if (current) {
           error.stale = true;
           error.kind = "stale";
           throw error;

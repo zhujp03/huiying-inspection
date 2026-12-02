@@ -7,10 +7,17 @@ function loadTencentMap(key) {
   if (!key) return Promise.reject(new Error("地图服务尚未配置，请联系管理员"));
   if (!mapLoader) mapLoader = new Promise((resolve, reject) => {
     const callback = `jundeMapReady${Date.now()}`;
+    const cleanup = () => { delete window[callback]; script.remove(); };
     window[callback] = () => { delete window[callback]; resolve(window.TMap); };
     const script = document.createElement("script");
     script.src = `https://map.qq.com/api/gljs?v=1.exp&key=${encodeURIComponent(key)}&libraries=service&callback=${callback}`;
-    script.onerror = () => reject(new Error("地图加载失败，请检查网络后重试"));
+    // 加载失败不能把 mapLoader 永久锁在 rejected：清理回调/节点并复位单飞，
+    // 用户重试（或重新挂载）时会真正再发一次脚本请求。
+    script.onerror = () => {
+      cleanup();
+      mapLoader = null;
+      reject(new Error("地图加载失败，请检查网络后重试"));
+    };
     document.head.append(script);
   });
   return mapLoader;
@@ -36,7 +43,7 @@ export function TencentStoreMap({ value, radiusMeters, onChange }) {
       const circle = new TMap.MultiCircle({ map, styles: { range: new TMap.CircleStyle({ color: "rgba(255,104,72,.18)", showBorder: true, borderColor: "#ff6848", borderWidth: 2 }) }, geometries: [{ id: "range", styleId: "range", center, radius: radiusMeters }] });
       // 全国搜索：不启用 regionFix，搜索请求不携带地图中心位置，结果不再被当前地图范围限制。
       runtime.current = { TMap, map, marker, circle, center, suggestion: new TMap.service.Suggestion({ pageSize: 8 }) };
-      map.on("idle", () => { runtime.current.center = map.getCenter(); });
+      map.on("idle", () => { if (runtime.current) runtime.current.center = map.getCenter(); });
       setStatus("拖动地图后可使用中心位置校准门店坐标");
     }).catch((error) => { if (active) setStatus(error.message); });
     return () => { active = false; runtime.current?.map?.destroy?.(); runtime.current = null; };

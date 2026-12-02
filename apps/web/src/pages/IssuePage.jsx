@@ -32,6 +32,22 @@ import { secureUuid } from "../utils/business.js";
 // 后端白名单按 base mime 归一化接受 mp4/aac/mpeg/webm（容忍 ";codecs=" 后缀）。
 export const RECORDER_MIME_CANDIDATES = ["audio/mp4", "audio/aac", "audio/webm"];
 
+// 待取消的编辑会话延迟取消表（跨实例）：SPA 离开后 200ms 内退出/重进同题（或 businessKey 变化重挂载）时，
+// 旧实例的 leaveCancelTimerRef 已随实例失效，只有模块级按 attempt:question 建表才能被新实例清除。
+// 后端 createEditSession 会恢复同一个 editSessionId，旧定时器若仍触发会把新实例正在编辑的会话取消。
+const pendingLeaveCancels = new Map();
+
+function leaveCancelKey(attemptId, questionId) {
+  return `${attemptId}:${questionId}`;
+}
+
+function clearPendingLeaveCancel(key) {
+  const timer = pendingLeaveCancels.get(key);
+  if (timer === undefined) return;
+  clearTimeout(timer);
+  pendingLeaveCancels.delete(key);
+}
+
 // 路由离开/页面卸载时的尽力取消（fire-and-forget）。与 services/drafts.js 的 cancelIssue 逻辑有意重复：
 // services 层经 adapters/http 不支持 keepalive，页面卸载后请求会被浏览器丢弃，故此处必须内联 fetch。
 function sendEditSessionCancel(attemptId, questionId, editSessionId) {
@@ -45,6 +61,8 @@ function sendEditSessionCancel(attemptId, questionId, editSessionId) {
     },
     // 与 adapters/http 同规则：bearer-only，不带浏览器 cookie（同宿主 Admin cookie 串扰防护）。
     credentials: "omit",
+    // Fastify 对声明 application/json 的空 body 一律 400：取消端点无业务字段也必须显式 "{}"。
+    body: "{}",
     keepalive: true,
   }).catch(() => {}); // 尽力而为：失败不阻塞、不弹错
 }
@@ -117,6 +135,8 @@ export function IssuePage() {
   const recordTimerRef = useRef(null);
   const recordStartedAtRef = useRef(0);
   const recordingRef = useRef(false);
+  // 取流/建 recorder 是异步窗口：期间 recordingRef 仍为 false，连点会并发 start；此 ref 防重入。
+  const startingRecordRef = useRef(false);
   // 播放（R99）：单例 Audio，卸载销毁。
   const audioRef = useRef(null);
   const objectUrlsRef = useRef([]);
@@ -175,6 +195,9 @@ export function IssuePage() {
       size: fileMeta.size,
       durationSeconds: fileMeta.durationSeconds,
       file: fileMeta.file,
+      name: fileMeta.name,
+      mime: fileMeta.mime,
+      mimeType: fileMeta.mimeType,
       status: "uploading",
       progressLabel: "正在上传",
     });
@@ -230,6 +253,10 @@ export function IssuePage() {
         size: fileMeta.size,
         durationSeconds: fileMeta.durationSeconds,
         file: fileMeta.file,
+        // R47：失败项必须保留真实类型/文件名，重试时才能原样重走 init（丢失会被服务端拒绝）。
+        name: fileMeta.name,
+        mime: fileMeta.mime,
+        mimeType: fileMeta.mimeType,
         status: "failed",
         progressLabel: uploadError?.message || "上传失败，请重试",
       });
@@ -346,6 +373,7 @@ export function IssuePage() {
 
   // 录音（R44）：每题最多 3 段；时长上限 audioMaxDurationSeconds||10 秒（setTimeout 停止，PM 适配点 2）。
   const toggleRecord = async () => {
+    if (startingRecordRef.current) return; // getRecorder 异步窗口内的二次点击直接忽略
     if (recordingRef.current) {
       stopRecording();
       return;
@@ -354,20 +382,36 @@ export function IssuePage() {
       toast("每题最多上传 3 段音频");
       return;
     }
-    let recorder;
+    startingRecordRef.current = true;
     try {
-      recorder = await getRecorder();
+      const recorder = await getRecorder();
+      // 取流期间用户已离开页面：立即停轨释放麦克风，不再启动 recorder（否则话筒常亮且无人释放）。
+      if (unloadedRef.current) {
+        const stream = streamRef.current;
+        streamRef.current = null;
+        if (stream) stream.getTracks().forEach((track) => track.stop());
+        recorderRef.current = null;
+        return;
+      }
+      chunksRef.current = [];
+      recordStartedAtRef.current = Date.now();
+      recorder.start(); // MediaRecorder 无 duration 参数，到点由 setTimeout 停止
+      recordingRef.current = true;
+      setRecording(true);
+      const maxSeconds = latestRef.current.question?.evidence?.audioMaxDurationSeconds || 10;
+      recordTimerRef.current = setTimeout(() => stopRecording(), maxSeconds * 1000);
     } catch {
-      toast("未能启动录音，请检查麦克风权限后重试");
-      return;
+      // 取流/构造 MediaRecorder/start 任一失败：释放已取到的音轨，避免麦克风常亮。
+      const stream = streamRef.current;
+      streamRef.current = null;
+      if (stream) stream.getTracks().forEach((track) => track.stop());
+      recorderRef.current = null;
+      chunksRef.current = [];
+      if (!unloadedRef.current) toast("未能启动录音，请检查麦克风权限后重试");
+    } finally {
+      // 无论成功/失败/卸载都复位，否则后续录音点击会被防重入守卫永久拦截。
+      startingRecordRef.current = false;
     }
-    chunksRef.current = [];
-    recordStartedAtRef.current = Date.now();
-    recorder.start(); // MediaRecorder 无 duration 参数，到点由 setTimeout 停止
-    recordingRef.current = true;
-    setRecording(true);
-    const maxSeconds = latestRef.current.question?.evidence?.audioMaxDurationSeconds || 10;
-    recordTimerRef.current = setTimeout(() => stopRecording(), maxSeconds * 1000);
   };
 
   // R47：失败项重试 = 先本地移除，再以原内容重走完整链路（新 clientFileId 在 stageFile 内生成）。
@@ -375,13 +419,30 @@ export function IssuePage() {
     const item = [...latestRef.current.images, ...latestRef.current.audios].find((entry) => entry.id === id);
     if (!item || !item.file) return;
     removeLocalItem(item.type, id);
-    stageFile({ type: item.type, file: item.file, path: item.path, size: item.size || 0, durationSeconds: item.durationSeconds });
+    stageFile({
+      type: item.type,
+      file: item.file,
+      path: item.path,
+      size: item.size || 0,
+      durationSeconds: item.durationSeconds,
+      // R47：失败项重试原样透传真实元数据（音频 mimeType 决定服务端白名单判定）。
+      name: item.name,
+      mime: item.mime,
+      mimeType: item.mimeType,
+    });
   };
 
   // R48：删除分流——id 以 local- 开头（未完成 init 的本地项）仅本地移除；否则先删远端，成功才本地移除。
   const deleteEvidence = async (id, type) => {
     const item = [...latestRef.current.images, ...latestRef.current.audios].find((entry) => entry.id === id);
     if (!item) return;
+    // 上传中的本地项 attachmentId 尚未确定：删除只会让在途请求完成后成为孤立附件。
+    // 选择「禁止删除」而非「完成后自动删除」：不给用户制造"点了删除却仍在后台上传"的错觉，
+    // 上传通常秒级完成，等完成后按常规删除即可。
+    if (item.status === "uploading") {
+      toast("附件正在上传，请稍候");
+      return;
+    }
     if (!String(id).startsWith("local-")) {
       try {
         await removeEvidence(routeMetaRef.current.attemptId, questionRef.current.id, editSessionIdRef.current, id);
@@ -512,6 +573,9 @@ export function IssuePage() {
       setError("未找到题目，请返回问卷重试");
       return () => { unloadedRef.current = true; };
     }
+    const leaveKey = leaveCancelKey(attemptId, questionId);
+    // 新实例重进同题：上一实例卸载时排的延迟取消必须作废（否则会取消刚恢复的同一编辑会话）。
+    clearPendingLeaveCancel(leaveKey);
     const meta = {
       assignmentId,
       attemptId,
@@ -541,6 +605,8 @@ export function IssuePage() {
           targetAnswer: targetRef.current,
         });
         if (unloadedRef.current) return;
+        // 恢复到同一编辑会话：再次清除上一实例可能残留的延迟取消（双保险，避免上传/确认 409）。
+        clearPendingLeaveCancel(leaveKey);
         const attachments = session.activeAttachments || current?.attachments || [];
         questionRef.current = nextQuestion;
         editSessionIdRef.current = session.id;
@@ -589,6 +655,7 @@ export function IssuePage() {
       // 路由离开/卸载尽力取消编辑会话（后端恢复语义兜底；会话已确认/取消则无需再取消）。
       const attemptId = routeMetaRef.current?.attemptId;
       const questionId = questionRef.current?.id;
+      // 绑定卸载瞬间的会话 id：延迟定时器触发时不得回读 ref（可能已指向重开的新会话，误杀用户新编辑）。
       const editSessionId = editSessionIdRef.current;
       if (attemptId && questionId && editSessionId && !sessionClosedRef.current) {
         if (pagehideRef.current) {
@@ -597,10 +664,16 @@ export function IssuePage() {
         } else {
           // SPA 路由离开：延迟后再复查 unloadedRef 仍为 true 才发——StrictMode 重挂载会把它
           // 置回 false，从而跳过取消，避免误杀重挂载恢复的会话。
-          leaveCancelTimerRef.current = setTimeout(() => {
-            leaveCancelTimerRef.current = null;
-            if (unloadedRef.current) sendEditSessionCancel(attemptId, questionId, editSessionId);
+          const timer = setTimeout(() => {
+            // 仅当本定时器仍登记在待取消表（未被重进同题的新实例 clear）时才发取消。
+            if (pendingLeaveCancels.get(leaveKey) === timer) {
+              pendingLeaveCancels.delete(leaveKey);
+              if (unloadedRef.current) sendEditSessionCancel(attemptId, questionId, editSessionId);
+            }
+            if (leaveCancelTimerRef.current === timer) leaveCancelTimerRef.current = null;
           }, 200);
+          leaveCancelTimerRef.current = timer;
+          pendingLeaveCancels.set(leaveKey, timer);
         }
       }
     };

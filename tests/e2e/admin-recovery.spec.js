@@ -452,7 +452,7 @@ test.describe("admin 会话过期与编辑器恢复", () => {
     await consoleCollector.expectClean();
   });
 
-  test("禁用存储时跨标签换号：迟到的 401 经身份核对按过期响应丢弃，不遮罩新登录", async ({ page, context }) => {
+  test("禁用存储时跨标签换号：迟到的 401 经身份核对按会话换人进入重认证，不影响新登录", async ({ page, context }) => {
     const consoleCollector = attachBusinessConsoleCollector(page, { allowSession401: true });
     const STORAGE_BREAKER = `
       Object.defineProperty(window, "localStorage", { value: { getItem: () => { throw new Error("storage disabled"); }, setItem: () => { throw new Error("storage disabled"); }, removeItem: () => {}, clear: () => {}, key: () => null, length: 0 } });
@@ -464,8 +464,17 @@ test.describe("admin 会话过期与编辑器恢复", () => {
     await page.getByRole("row", { name: /静安嘉里中心店/ }).getByRole("button", { name: "编辑" }).click();
     await page.getByLabel("门店名称").fill("禁用存储迟到401门店");
     await page.request.post(fixtureControl, { data: { storeSaveUnauthorized: 1, storeSaveUnauthorizedDelayMs: 3000 } });
+    // 时序同步：扣住身份核对探测，直到另一标签完成换号才让它打到服务端。
+    // 否则高负载下 tab2 登录可能晚于 401 探测，探测仍读到旧身份 → stale → 无遮罩，断言随机失败。
+    let releaseIdentityProbe;
+    const identityProbeGate = new Promise((resolve) => { releaseIdentityProbe = resolve; });
+    await page.route((url) => url.pathname === "/api/me", async (route) => {
+      await identityProbeGate;
+      const response = await route.fetch();
+      await route.fulfill({ response });
+    });
     await page.getByRole("button", { name: "保存门店" }).click();
-    await page.getByRole("button", { name: "确认保存" }).click(); // PATCH 在途：3 秒后 401
+    await page.getByRole("button", { name: "确认保存" }).click(); // PATCH 在途：3 秒后 401（探测被门闸扣住）
     const tab2 = await context.newPage();
     await tab2.addInitScript(STORAGE_BREAKER);
     await tab2.goto("/");
@@ -475,11 +484,12 @@ test.describe("admin 会话过期与编辑器恢复", () => {
     await tab2.getByLabel("密码").fill("correct-password");
     await tab2.getByRole("button", { name: "登录" }).click();
     await expect(tab2.locator(".admin-user").getByText("静安嘉里中心店")).toBeVisible();
-    // 迟到的 401：身份核对发现 cookie 仍有效（门店负责人）→ 按 stale 丢弃——不遮罩、不重放
+    releaseIdentityProbe(); // 换号已完成：放行探测，此时 cookie 必然是门店负责人
+    // 迟到的 401：身份核对发现 cookie 已换人（门店负责人）→ 本标签旧会话 fail closed 进入可恢复重认证，
+    // 绝不以新身份继续落旧界面的写入；新标签的登录不受打扰。
     await page.waitForTimeout(3500);
-    await expect(page.getByRole("heading", { name: "登录已过期，请重新登录" })).toHaveCount(0);
-    await expect(page.getByRole("heading", { name: "编辑门店和范围" })).toBeVisible();
-    await expect(page.getByText("登录已失效，请重新登录")).toBeVisible(); // stale 只就地展示
+    await expect(page.getByRole("heading", { name: "登录已过期，请重新登录" })).toBeVisible();
+    await expect(page.getByLabel("门店名称")).toBeHidden();
     await expect(tab2.getByRole("heading", { name: "暗访执行工作台" })).toBeVisible(); // 新账号登录不受打扰
     await consoleCollector.expectClean();
   });
@@ -546,7 +556,7 @@ test.describe("admin 会话过期与编辑器恢复", () => {
     await consoleCollector.expectClean();
   });
 
-  test("禁用存储时探测在途被新登录取代：迟到的 401 经探测与代际复核 fail closed，不重放", async ({ page, context }) => {
+  test("禁用存储时探测在途被新登录取代：迟到的 401 经身份核对 fail closed 进入重认证，不重放", async ({ page, context }) => {
     const consoleCollector = attachBusinessConsoleCollector(page, { allowSession401: true });
     const STORAGE_BREAKER = `
       Object.defineProperty(window, "localStorage", { value: { getItem: () => { throw new Error("storage disabled"); }, setItem: () => { throw new Error("storage disabled"); }, removeItem: () => {}, clear: () => {}, key: () => null, length: 0 } });
@@ -559,9 +569,9 @@ test.describe("admin 会话过期与编辑器恢复", () => {
     let patchCount = 0;
     page.on("request", (r) => { if (r.method() === "PATCH" && r.url().includes("/api/admin/stores/")) patchCount += 1; });
     await page.getByLabel("门店名称").fill("探测保持竞态门店");
-    await page.request.post(fixtureControl, { data: { storeSaveUnauthorized: 1, storeSaveUnauthorizedDelayMs: 2500 } });
+    await page.request.post(fixtureControl, { data: { storeSaveUnauthorized: 1, storeSaveUnauthorizedDelayMs: 4000 } });
     await page.getByRole("button", { name: "保存门店" }).click();
-    await page.getByRole("button", { name: "确认保存" }).click(); // PATCH 在途：2.5 秒后 401
+    await page.getByRole("button", { name: "确认保存" }).click(); // PATCH 在途：4 秒后 401（另一标签已先完成换号）
     // 401 抵达后触发身份核对探测；探测被本页路由扣住 6 秒——期间另一标签完成换账号登录
     await page.route((url) => url.pathname === "/api/me", async (route) => {
       const response = await route.fetch();
@@ -577,11 +587,11 @@ test.describe("admin 会话过期与编辑器恢复", () => {
     await tab2.getByLabel("密码").fill("correct-password");
     await tab2.getByRole("button", { name: "登录" }).click();
     await expect(tab2.locator(".admin-user").getByText("静安嘉里中心店")).toBeVisible();
-    // 迟到的 401 → 探测在途期间已完成换账号登录：探测结果（新身份有效）+ 代际复核 → stale
+    // 迟到的 401：探测到的 cookie 已不属于发起请求的用户（换号/登出）→ 本标签旧会话 fail closed
+    // 进入可恢复重认证；旧写入零重放，新标签的登录不受打扰。
     await page.waitForTimeout(8000);
-    await expect(page.getByRole("heading", { name: "登录已过期，请重新登录" })).toHaveCount(0);
-    await expect(page.getByRole("heading", { name: "编辑门店和范围" })).toBeVisible();
-    await expect(page.getByText("登录已失效，请重新登录")).toBeVisible(); // stale 只就地展示
+    await expect(page.getByRole("heading", { name: "登录已过期，请重新登录" })).toBeVisible();
+    await expect(page.getByLabel("门店名称")).toBeHidden();
     expect(patchCount).toBe(1); // 零重放
     await expect(tab2.getByRole("heading", { name: "暗访执行工作台" })).toBeVisible(); // 新账号登录不受打扰
     await consoleCollector.expectClean();

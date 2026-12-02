@@ -28,7 +28,8 @@ Page({
   remark(event) { const value = event.detail.value; this.setData({ remark: value, remarkMissing: this.data.target === "unscored" && !value.trim() }); },
   chooseImage() {
     // 问题照片所有题可选、选填；上限默认 4 张（服务端未配置 imageMaxCount 时同值）。
-    const maxCount = this.data.question.evidence.imageMaxCount || 4;
+    // evidence 可能缺失（历史/极简问卷），一律安全读取。
+    const maxCount = this.data.question?.evidence?.imageMaxCount || 4;
     const remaining = maxCount - this.data.images.length;
     if (remaining <= 0) return this.message(`每题最多上传 ${maxCount} 张照片`);
     wx.chooseMedia({ count: remaining, mediaType: ["image"], sourceType: ["camera", "album"], success: (result) => result.tempFiles.forEach((file) => this.stageFile({ type: "image", path: file.tempFilePath, size: file.size })) });
@@ -43,7 +44,7 @@ Page({
     }
     if (!this.data.recording) {
       if (this.data.audios.length >= 3) return this.message("每题最多上传 3 段音频");
-      const maxSeconds = this.data.question.evidence.audioMaxDurationSeconds || 10;
+      const maxSeconds = this.data.question?.evidence?.audioMaxDurationSeconds || 10;
       recorder.start({ duration: maxSeconds * 1000, format: "mp3" }); this.setData({ recording: true });
     } else recorder.stop();
   },
@@ -62,7 +63,7 @@ Page({
       const nextRevision = Number(completed.revision);
       if (Number.isSafeInteger(nextRevision) && nextRevision > Number(this.data.meta.revision || 0)) this.setData({ meta: { ...this.data.meta, revision: nextRevision } });
       this.replace(file.type, tempId, { ...completed, id: init.attachmentId, clientFileId, type: file.type, path: file.path, size: file.size, durationSeconds: file.durationSeconds, status: "staged_ready", progressLabel: "上传成功" });
-    } catch (error) { this.replace(file.type, tempId, { id: tempId, type: file.type, path: file.path, status: "failed", progressLabel: error.message }); }
+    } catch (error) { this.replace(file.type, tempId, { id: tempId, type: file.type, path: file.path, size: file.size, durationSeconds: file.durationSeconds, status: "failed", progressLabel: error.message }); }
   },
   retryUpload(event) { const item = [...this.data.images, ...this.data.audios].find((entry) => entry.id === event.currentTarget.dataset.id); if (item) { this.removeLocal(item.type, item.id); this.stageFile({ type: item.type, path: item.path, size: item.size || 0, durationSeconds: item.durationSeconds }); } },
   async deleteEvidence(event) { const { id, type } = event.currentTarget.dataset; const item = [...this.data.images, ...this.data.audios].find((entry) => entry.id === id); if (!item) return; if (!id.startsWith("local-")) { try { await removeEvidence(this.data.meta.attemptId, this.data.question.id, this.data.editSessionId, id); } catch (error) { return this.message(error.message); } } this.removeLocal(type, id); },
@@ -84,10 +85,11 @@ Page({
     });
   },
   async save() {
+    if (this.data.saving) return;
     if (this.data.target === "unscored") {
       // 问题照片选填：历史 imageRequired 配置不再作为确认门槛；音频要求保持既有口径。
       if (!this.data.remark.trim()) return this.message("请填写问题说明");
-      if (this.data.question.evidence.audioRequired && !this.data.audios.some((item) => ["active", "staged_ready"].includes(item.status))) return this.message("请先上传成功的问题音频");
+      if (this.data.question?.evidence?.audioRequired && !this.data.audios.some((item) => ["active", "staged_ready"].includes(item.status))) return this.message("请先上传成功的问题音频");
       if ([...this.data.images, ...this.data.audios].some((item) => item.status === "uploading")) return this.message("请等待附件上传完成");
     }
     this.setData({ saving: true });

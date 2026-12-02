@@ -49,6 +49,7 @@ export function useAdminLocation() {
 }
 
 function apply(href, { replace = false } = {}) {
+  rollingBackTo = null; // 新的应用内导航已接管历史，清掉可能残留的回滚标记
   if (replace) {
     window.history.replaceState({ ...(window.history.state || {}), adminIdx: currentIdx }, "", href);
   } else {
@@ -81,6 +82,7 @@ export function forceNavigate(href, options = {}) { apply(href, options); }
 
 // 确认弹窗裁决：确认=执行拦截的动作（真实遍历到目标条目/推送/退出登录），取消=停留原地。
 export function confirmLeave() {
+  rollingBackTo = null; // 裁决即结束回滚等待，避免残留标记误吞下一次真实 popstate
   const resolved = pending;
   pending = null;
   if (!resolved) return;
@@ -90,7 +92,7 @@ export function confirmLeave() {
   bypassNext = true;
   window.history.go(resolved.targetIdx - currentIdx);
 }
-export function cancelLeave() { pending = null; }
+export function cancelLeave() { rollingBackTo = null; pending = null; }
 
 window.addEventListener("popstate", (event) => {
   const idx = Number(event.state?.adminIdx ?? 0);
@@ -106,6 +108,12 @@ window.addEventListener("popstate", (event) => {
     currentIdx = idx;
     current = readHref();
     emit();
+    return;
+  }
+  // 同一条目的 popstate（外部 replaceState / hash 变化等）：绝不 history.go(0)——那是整页刷新，
+  // 会丢掉编辑器草稿；只把 URL 规整回本应用当前地址，视图与表单保持不动。
+  if (idx === currentIdx) {
+    window.history.replaceState({ ...(window.history.state || {}), adminIdx: currentIdx }, "", current);
     return;
   }
   const href = readHref();

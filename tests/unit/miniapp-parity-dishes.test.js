@@ -120,6 +120,10 @@ async function loadPage(tag) {
   else if (tag === "onload-config-gate-loading") await import("../../apps/miniapp/miniprogram/pages/dishes/index.js?parity-dishes-onload-config-gate-loading");
   else if (tag === "onload-config-fail") await import("../../apps/miniapp/miniprogram/pages/dishes/index.js?parity-dishes-onload-config-fail");
   else if (tag === "persist-sha") await import("../../apps/miniapp/miniprogram/pages/dishes/index.js?parity-dishes-persist-sha");
+  else if (tag === "highlight-clear") await import("../../apps/miniapp/miniprogram/pages/dishes/index.js?parity-dishes-highlight-clear");
+  else if (tag === "missing-category") await import("../../apps/miniapp/miniprogram/pages/dishes/index.js?parity-dishes-missing-category");
+  else if (tag === "preview-highlight") await import("../../apps/miniapp/miniprogram/pages/dishes/index.js?parity-dishes-preview-highlight");
+  else if (tag === "ocr-poll-cap") await import("../../apps/miniapp/miniprogram/pages/dishes/index.js?parity-dishes-ocr-poll-cap");
   else throw new Error(`unknown page tag: ${tag}`);
   return pageConfig;
 }
@@ -601,5 +605,105 @@ describe("摘要持久化与静态契约", () => {
     expect(source).toContain("loadPublicConfig");
     expect(source).toContain("keep_as_manual");
     expect(source).not.toMatch(/Date\.now/);
+  });
+});
+
+describe("闪光点清空：删除全部条目也要下发 { highlights: [] }", () => {
+  it("没有可见条目（已全部删除）时仍调用保存接口，不让服务端旧数据复活", async () => {
+    pageConfig = await loadPage("highlight-clear");
+    installWx();
+    installApp({ publicConfig: { features: {} } });
+    apiMocks.saveOtherRecords.mockResolvedValue({ revision: 8 });
+    const context = makeContext({ highlights: [{ id: "h-1", text: "", persisted: true, photos: [], pending: [] }] }, { routeMeta: metaFixture() });
+    const saved = await pageConfig.persistHighlightsToServer.call(context);
+    expect(apiMocks.saveOtherRecords).toHaveBeenCalledTimes(1);
+    expect(apiMocks.saveOtherRecords.mock.calls[0]).toEqual(["attempt-1", { highlights: [], revision: 7 }]);
+    expect(saved).toEqual({ revision: 8 });
+    expect(context.routeMeta.revision).toBe(8);
+    expect(context.data.highlights[0].persisted).toBe(false);
+  });
+});
+
+describe("缺题拦截回跳问卷使用题目真实分类（不再硬编码 product）", () => {
+  it("第一道未完成题的 category=environment 时 redirectTo 携 category=environment", async () => {
+    pageConfig = await loadPage("missing-category");
+    installWx();
+    installApp({ publicConfig: { features: {} } });
+    apiMocks.getAssignment.mockResolvedValue({ status: "draft", receiptRequired: false });
+    apiMocks.getDraft.mockResolvedValue({
+      attempt: { id: "attempt-1", status: "draft", revision: 2 },
+      questionnaireVersion: { id: "qv-1" },
+      questions: [{ id: "q-1", number: 1, category: "environment" }, { id: "q-2", number: 2, category: "service" }],
+      answers: {}, dishes: [], dishRequirements: [], otherRecords: {},
+    });
+    const context = makeContext({}, { routeMeta: metaFixture({ revision: 2 }) });
+    await pageConfig.load.call(context);
+    expect(globalThis.wx.showToast).toHaveBeenCalledWith(expect.objectContaining({ title: "请先完成第 1 题" }));
+    expect(globalThis.wx.redirectTo).toHaveBeenCalledTimes(1);
+    const url = globalThis.wx.redirectTo.mock.calls[0][0].url;
+    expect(url).toContain("category=environment");
+    expect(url).not.toContain("category=product");
+  });
+});
+
+describe("闪光点照片独立预览（不再借用小票列表）", () => {
+  it("previewHighlight 只传当前条目的照片与待传项，不含消费小票", async () => {
+    pageConfig = await loadPage("preview-highlight");
+    installWx();
+    installApp({ publicConfig: { features: {} } });
+    const context = makeContext({
+      highlights: [{
+        id: "h-1", text: "环境很好", persisted: true,
+        photos: [{ id: "p-1", previewUrl: "https://cdn.test/h1", status: "ready" }],
+        pending: [{ clientFileId: "c-1", localPath: "wxfile://tmp/h2.jpg", status: "uploading" }],
+      }],
+      receipts: [{ id: "att-1", previewUrl: "https://cdn.test/receipt", status: "ready" }],
+      pendingReceipts: [{ clientFileId: "r-1", localPath: "wxfile://tmp/receipt.jpg", status: "local_selected" }],
+    }, { routeMeta: metaFixture() });
+    pageConfig.previewHighlight.call(context, { currentTarget: { dataset: { id: "h-1", url: "https://cdn.test/h1" } } });
+    expect(globalThis.wx.previewImage).toHaveBeenCalledTimes(1);
+    expect(globalThis.wx.previewImage).toHaveBeenCalledWith({ current: "https://cdn.test/h1", urls: ["https://cdn.test/h1", "wxfile://tmp/h2.jpg"] });
+    pageConfig.previewHighlight.call(context, { currentTarget: { dataset: { id: "h-1", url: "" } } });
+    expect(globalThis.wx.previewImage).toHaveBeenCalledTimes(1);
+  });
+
+  it("WXML 中闪光点照片与小票预览分别绑定 previewHighlight / previewReceipt", () => {
+    const repoRoot = resolve(import.meta.dirname, "../..");
+    const wxml = readFileSync(resolve(repoRoot, "apps/miniapp/miniprogram/pages/dishes/index.wxml"), "utf8");
+    expect((wxml.match(/bindtap="previewHighlight"/g) || [])).toHaveLength(2);
+    expect((wxml.match(/bindtap="previewReceipt"/g) || [])).toHaveLength(2);
+  });
+});
+
+describe("OCR 轮询上限（不再无限轮询）", () => {
+  it("第 60 次触发上限停止调度，第 59 次仍调度定时器", async () => {
+    pageConfig = await loadPage("ocr-poll-cap");
+    installWx();
+    installApp({ publicConfig: { features: {} } });
+    const capped = makeContext(
+      { ocrJob: { id: "job-1", status: "processing" }, ocrView: { terminal: false } },
+      { routeMeta: metaFixture(), pageVisible: true, recovery: { jobId: "job-1" } },
+    );
+    pageConfig.scheduleOcrPoll.call(capped, 60);
+    expect(apiMocks.getReceiptOcrJob).not.toHaveBeenCalled();
+    expect(capped.data.ocrError).toContain("恢复识别");
+    expect(capped.ocrTimer).toBeNull();
+    pageConfig.stopOcrPolling.call(capped);
+
+    const scheduled = makeContext(
+      { ocrJob: { id: "job-1", status: "processing" }, ocrView: { terminal: false } },
+      { routeMeta: metaFixture(), pageVisible: true, recovery: { jobId: "job-1" } },
+    );
+    pageConfig.scheduleOcrPoll.call(scheduled, 59);
+    expect(scheduled.data.ocrError).toBe("");
+    expect(scheduled.ocrTimer).toBeTruthy();
+    expect(apiMocks.getReceiptOcrJob).not.toHaveBeenCalled();
+    pageConfig.stopOcrPolling.call(scheduled);
+  });
+
+  it("源码声明 OCR_POLL_MAX_ATTEMPTS 常量作为上限", () => {
+    const repoRoot = resolve(import.meta.dirname, "../..");
+    const source = readFileSync(resolve(repoRoot, "apps/miniapp/miniprogram/pages/dishes/index.js"), "utf8");
+    expect(source).toMatch(/const OCR_POLL_MAX_ATTEMPTS = \d+/);
   });
 });
