@@ -4,7 +4,7 @@ import { buildApp } from "../../apps/api/src/app.js";
 import { createPasswordService } from "../../apps/api/src/auth/passwords.js";
 import { uuidv7 } from "../../apps/api/src/ids.js";
 import { seedRbac } from "../../db/seeds/rbac.mjs";
-import { expireExportJobs, runExportJobs } from "../../apps/worker/src/export-jobs.js";
+import { expireExportJobs, EXPORT_REQUESTER_INACTIVE, runExportJobs } from "../../apps/worker/src/export-jobs.js";
 
 import { assertIntegrationTestDatabase } from "../helpers/test-database-guard.mjs";
 
@@ -266,6 +266,46 @@ describe.sequential("PostgreSQL export expiry", () => {
     } finally {
       app.jundeCos.createExportDownloadUrl = originalSign;
     }
+    await app.close();
+  });
+
+  test("发起人账号停用后不得继续导出：任务置失败且不产出文件", async () => {
+    const cos = fakeCos();
+    const { app, userId } = await createAdminApp(cos);
+    const jobId = uuidv7();
+    await pool.query(`INSERT INTO export_jobs (id,requested_by,scope_snapshot_json,filters_json,job_kind,status,expires_at)
+      VALUES ($1,$2,$3,$4,'submissions','queued',now()+INTERVAL '7 days')`,
+    [jobId, userId, JSON.stringify([{ scope_type: "all" }]), JSON.stringify({ kind: "submissions", filters: {} })]);
+    await pool.query("UPDATE users SET status='disabled' WHERE id=$1", [userId]);
+
+    expect(await runExportJobs({ pool, cos })).toMatchObject({ claimed: 1, completed: 0, failed: 1 });
+    const row = await pool.query("SELECT status,failure_code,storage_key,file_name FROM export_jobs WHERE id=$1", [jobId]);
+    expect(row.rows[0]).toMatchObject({ status: "failed", failure_code: EXPORT_REQUESTER_INACTIVE, storage_key: null, file_name: null });
+    expect(cos.uploaded).toHaveLength(0);
+    await app.close();
+  });
+
+  test("expireExportJobs 同步过期超期 processing 僵尸行；租约过期但未超有效期的行保持可重认领", async () => {
+    const cos = fakeCos();
+    const { app, userId } = await createAdminApp(cos);
+    // 僵尸：租约与任务有效期都已过，claimJobs 永不认领、也不会自行落终态
+    const zombieId = uuidv7();
+    await pool.query(`INSERT INTO export_jobs (id,requested_by,scope_snapshot_json,filters_json,job_kind,status,locked_by,lease_expires_at,expires_at)
+      VALUES ($1,$2,$3,$4,'submissions','processing',$5,now()-INTERVAL '10 minutes',now()-INTERVAL '1 hour')`,
+    [zombieId, userId, JSON.stringify([{ scope_type: "all" }]), JSON.stringify({ kind: "submissions", filters: {} }), uuidv7()]);
+    // 非僵尸：租约已过期但任务仍在有效期，claimJobs 会重新认领
+    const reclaimableId = uuidv7();
+    await pool.query(`INSERT INTO export_jobs (id,requested_by,scope_snapshot_json,filters_json,job_kind,status,locked_by,lease_expires_at,expires_at)
+      VALUES ($1,$2,$3,$4,'submissions','processing',$5,now()-INTERVAL '10 minutes',now()+INTERVAL '7 days')`,
+    [reclaimableId, userId, JSON.stringify([{ scope_type: "all" }]), JSON.stringify({ kind: "submissions", filters: {} }), uuidv7()]);
+
+    expect(await expireExportJobs({ pool, cos })).toMatchObject({ expired: 1, failed: 0 });
+    const rows = await pool.query("SELECT id,status,locked_by,lease_expires_at FROM export_jobs WHERE id=ANY($1)", [[zombieId, reclaimableId]]);
+    const byId = Object.fromEntries(rows.rows.map((row) => [row.id, row]));
+    expect(byId[zombieId]).toMatchObject({ status: "expired", locked_by: null, lease_expires_at: null });
+    expect(byId[reclaimableId].status).toBe("processing");
+    // 幂等：再次执行不再计数
+    expect(await expireExportJobs({ pool, cos })).toMatchObject({ expired: 0 });
     await app.close();
   });
 });

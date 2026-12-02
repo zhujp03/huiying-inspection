@@ -12,7 +12,7 @@
 import ExcelJS from "exceljs";
 import { readFileSync } from "node:fs";
 import { applyScoreWipe } from "../../../packages/domain/index.js";
-import { XLSX_CONTENT_TYPE } from "./dashboard-export.js";
+import { workbookCellText, XLSX_CONTENT_TYPE } from "./dashboard-export.js";
 
 export { XLSX_CONTENT_TYPE };
 
@@ -71,7 +71,14 @@ export function reconstructScoreRows(questions, snapshotAnswers, { categoryNames
   const enabledIds = new Set(questions.map((question) => question.id));
   const answerByQuestion = new Map();
   for (const answer of answers) {
-    if (!answer || typeof answer.question_id !== "string" || !enabledIds.has(answer.question_id)) continue; // 停用题残留作答不进逐题行，只参与总分重放
+    if (!answer || typeof answer.question_id !== "string") continue;
+    // 停用题残留作答不进逐题行，只参与总分重放：分值必须是真实保存的非负整数，
+    // null/""/布尔的 Number() 折算或小数/负数一律拒绝（fail closed），绝不静默折算后凑总分
+    if (!enabledIds.has(answer.question_id)) {
+      const awarded = answer.awarded_score;
+      if (typeof awarded !== "number" || !Number.isInteger(awarded) || awarded < 0) throw exportError(EXPORT_SUBMISSION_SCORES_MISSING, "提交作答快照存在停用题残留作答且分值异常，无法安全重建逐题得分");
+      continue;
+    }
     if (answerByQuestion.has(answer.question_id)) throw exportError(EXPORT_SUBMISSION_SCORES_MISSING, "提交作答快照存在重复作答，无法安全重建逐题得分");
     answerByQuestion.set(answer.question_id, answer);
   }
@@ -221,7 +228,7 @@ const rightStyle = { vertical: "middle", horizontal: "right", wrapText: true };
 // border === false 表示完全无边框（参考模板的标题/信息标签无任何边框）
 const setCell = (sheet, rowNumber, column, value, { fill, font, alignment, border } = {}) => {
   const cell = sheet.getRow(rowNumber).getCell(column);
-  cell.value = value;
+  cell.value = workbookCellText(value);
   if (border !== false) cell.border = cellBorder(border);
   cell.font = { name: TEMPLATE_FONT, size: 10, ...(font ?? {}) };
   if (fill) cell.fill = fill;

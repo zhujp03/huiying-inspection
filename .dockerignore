@@ -14,6 +14,8 @@ coverage
 *.log
 *.dump
 *.png
+# 导出评估表 Logo 必须进入 worker 镜像：取反规则晚于 *.png 才生效（后者覆盖前者）。
+!apps/worker/src/assets/jiangdao-logo.png
 dist
 apps/admin/dist
 apps/admin/node_modules

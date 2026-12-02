@@ -34,12 +34,12 @@
    - `curl -s https://<你的域名>/api/health/live` → 200（同源反代打通的直接证据）；
    - 浏览器打开 `https://<你的域名>/`，登录后全程 Network 面板只有 `<你的域名>/api/*` 同源请求。
 
-### 2.1 已知缺口（红线外，本批不改，后续批次/运维待办）
+### 2.1 web 产物覆盖（历史缺口已由发布脚本补齐）
 
-以下脚本尚未覆盖 web 产物，上线时需**运维手动保证**第 2 步已执行：
+以下脚本现已覆盖 web 产物，发布时无需再手工补跑构建/扫描：
 
-- `scripts/preflight-production.mjs` 只检查 `apps/admin/dist/index.html` 存在性，不查 `apps/web/dist/index.html` 与 `WEB_ORIGIN` 配置；
-- `scripts/release-prepare.mjs` 只构建 admin 产物，且泄密扫描清单不含 `apps/web/dist`——web 构建需单独跑 `npm --prefix apps/web run build`，泄密扫描暂无 web 产物覆盖；
+- `scripts/preflight-production.mjs` 同时检查 `apps/admin/dist/index.html` 与 `apps/web/dist/index.html` 存在性（`WEB_ORIGIN` 缺失仍由 Compose/Caddy 失败关闭）；
+- `scripts/release-prepare.mjs` 同时构建 admin 与 web 产物，并把 `apps/web/dist` 纳入泄密/占位值扫描；
 - 兜底现状：产物缺失时 Docker 会静默创建空挂载目录，仅 caddy healthcheck（见第 3 条）能把该错误暴露为 unhealthy。
 
 ## 3. COS 存储桶 CORS 控制台配置（用户手动操作项，代码不代做）

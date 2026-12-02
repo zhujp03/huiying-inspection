@@ -16,8 +16,8 @@ const exportJob = (filters) => ({
   filters_json: { kind: "submissions", filters },
 });
 
-// mock pool：捕获 SQL 文本与参数；claimJobs 返回目标 job，submissionRows 返回空行集
-function capturePool(job) {
+// mock pool：捕获 SQL 文本与参数；claimJobs 返回目标 job，submissionRows 返回注入的行集
+function capturePool(job, rows = []) {
   const queries = [];
   const claim = { rows: [job], rowCount: 1 };
   return {
@@ -33,6 +33,9 @@ function capturePool(job) {
     },
     async query(text, params) {
       queries.push({ text: String(text), params });
+      // 导出执行前复核发起人仍为 approved_active（worker 的账号停用保护）
+      if (String(text).includes("SELECT status FROM users")) return { rows: [{ status: "approved_active" }], rowCount: 1 };
+      if (String(text).includes("FROM submission_versions submission")) return { rows, rowCount: rows.length };
       return { rows: [], rowCount: 1 };
     },
   };
@@ -93,5 +96,19 @@ describe("导出筛选方向统一", () => {
     expect(query.params.at(-1)).toBe(MAX_ROWS);
     const placeholders = [...new Set(query.text.match(/\$\d+/g).map((token) => Number(token.slice(1))))].sort((a, b) => a - b);
     expect(placeholders).toEqual(query.params.map((_, index) => index + 1));
+  });
+
+  it("worker CSV：max_score=0 时得分率输出 0% 而非 NaN%", async () => {
+    const row = {
+      submitted_at: new Date("2026-10-01T00:00:00.000Z"), task_name: "零满分任务", business_no: "S-ZERO", store_name: "零满分门店",
+      region_name: "零满分区域", inspector_name: "零满分探员", total_score: 0, max_score: 0, issue_count: 0,
+    };
+    const pool = capturePool(exportJob({}), [row]);
+    const uploaded = [];
+    await runExportJobs({ pool, cos: { putExportObject: async (object) => uploaded.push(object), deleteExportObject: async () => {} } });
+    expect(uploaded).toHaveLength(1);
+    const body = uploaded[0].body.toString("utf8");
+    expect(body).not.toContain("NaN");
+    expect(body).toContain('"0%"');
   });
 });

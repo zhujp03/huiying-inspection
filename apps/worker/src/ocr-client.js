@@ -14,6 +14,10 @@ const ocrError = (code, message) => Object.assign(new Error(message), { code });
 // 其余（签名失败、图片无效/超限等）映射为终态 OCR_RESPONSE_INVALID，重试无意义。
 const retryableTencentOcrError = (code) => /^(InternalError|RequestLimitExceeded|LimitExceeded|Throttling)/.test(String(code));
 
+// Paddle sidecar 的 400/413/415/422 是参数/媒体类错误，重试无意义（终态）；
+// 5xx、429 与网络错误保留可重试语义，由 worker 按重试上限兜底。
+const PADDLE_TERMINAL_STATUSES = new Set([400, 413, 415, 422]);
+
 export function createOcrClient(config) {
   const provider = config.OCR_PROVIDER || "none";
   if (provider === "tencent") {
@@ -67,10 +71,19 @@ export function createOcrClient(config) {
     configured,
     async recognize(imageBytes) {
       if (!configured) { const error = new Error("PaddleOCR 服务尚未配置"); error.code = "OCR_NOT_CONFIGURED"; throw error; }
-      const response = await fetch(`${config.OCR_SERVICE_URL}/v1/ocr`, { method: "POST", headers: { "content-type": "application/octet-stream" }, body: imageBytes, signal: AbortSignal.timeout(config.OCR_REQUEST_TIMEOUT_MS) });
-      if (!response.ok) { const error = new Error("PaddleOCR 服务暂不可用"); error.code = "OCR_UNAVAILABLE"; throw error; }
-      const body = await response.json();
-      if (!Array.isArray(body.lines)) { const error = new Error("PaddleOCR 响应无效"); error.code = "OCR_RESPONSE_INVALID"; throw error; }
+      let response;
+      try {
+        response = await fetch(`${config.OCR_SERVICE_URL}/v1/ocr`, { method: "POST", headers: { "content-type": "application/octet-stream" }, body: imageBytes, signal: AbortSignal.timeout(config.OCR_REQUEST_TIMEOUT_MS) });
+      } catch {
+        // 网络错误/超时不得裸抛：与腾讯分支一致归为可重试的 OCR_UNAVAILABLE。
+        throw ocrError("OCR_UNAVAILABLE", "PaddleOCR 服务暂不可用");
+      }
+      if (!response.ok) {
+        if (PADDLE_TERMINAL_STATUSES.has(Number(response.status))) throw ocrError("OCR_RESPONSE_INVALID", "PaddleOCR 请求无效");
+        throw ocrError("OCR_UNAVAILABLE", "PaddleOCR 服务暂不可用");
+      }
+      const body = await response.json().catch(() => null);
+      if (!Array.isArray(body?.lines)) throw ocrError("OCR_RESPONSE_INVALID", "PaddleOCR 响应无效");
       return body.lines;
     },
   });

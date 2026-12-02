@@ -7,12 +7,30 @@ import { spawn } from "node:child_process";
 import { loadConfig } from "../apps/api/src/config.js";
 import { createStorageProvider } from "../apps/api/src/storage/index.js";
 
-const run = (command, args) => new Promise((resolve, reject) => {
-  const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
+// 连接信息只经子进程环境变量传递：命令行参数对同机进程可见，密码绝不能出现在 argv。
+const pgEnv = (databaseUrl) => {
+  const url = new URL(databaseUrl);
+  // 清掉宿主机可能残留的 PG*，连接信息以 URL 为唯一来源，避免连错库/凭据串用。
+  const env = { ...process.env };
+  for (const key of ["PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE", "PGSSLMODE"]) delete env[key];
+  if (url.hostname) env.PGHOST = url.hostname.replace(/^\[|\]$/g, ""); // IPv6 字面量 URL 带方括号，libpq 只接受裸地址
+  if (url.port) env.PGPORT = url.port;
+  if (url.username) env.PGUSER = decodeURIComponent(url.username);
+  if (url.password) env.PGPASSWORD = decodeURIComponent(url.password);
+  const database = url.pathname.replace(/^\/+/, "");
+  if (database) env.PGDATABASE = decodeURIComponent(database);
+  const sslmode = url.searchParams.get("sslmode");
+  if (sslmode) env.PGSSLMODE = sslmode;
+  return env;
+};
+// 子进程 stdout 必须消费：pg_restore --list 的 TOC 超过管道缓冲（64KB）时会写阻塞，
+// 父进程不读就永远等不到退出。stdout 用 "ignore" 由内核丢弃；stderr 留作错误诊断。
+const run = (command, args, env) => new Promise((resolve, reject) => {
+  const child = spawn(command, args, { stdio: ["ignore", "ignore", "pipe"], env });
   let stderr = "";
   child.stderr.on("data", (chunk) => { stderr += chunk; });
   child.on("error", reject);
-  child.on("exit", (code) => code === 0 ? resolve() : reject(new Error(`${command} failed (${code}): ${stderr.slice(0, 500)}`)));
+  child.on("close", (code) => code === 0 ? resolve() : reject(new Error(`${command} failed (${code}): ${stderr.slice(0, 500)}`)));
 });
 const fileSha256 = async (path) => new Promise((resolve, reject) => {
   const digest = createHash("sha256");
@@ -28,9 +46,10 @@ const prefix = (process.env.BACKUP_PREFIX || "postgres").replace(/^\/+|\/+$/g, "
 if (!/^[a-zA-Z0-9/_-]+$/.test(prefix)) throw new Error("BACKUP_PREFIX contains unsupported characters.");
 const workspace = await mkdtemp(join(tmpdir(), "junde-pg-backup-"));
 const output = join(workspace, "database.dump");
+const childEnv = pgEnv(databaseUrl);
 try {
-  await run("pg_dump", ["--dbname", databaseUrl, "--format=custom", "--no-owner", "--no-privileges", "--file", output]);
-  await run("pg_restore", ["--list", output]);
+  await run("pg_dump", ["--format=custom", "--no-owner", "--no-privileges", "--file", output], childEnv);
+  await run("pg_restore", ["--list", output], childEnv);
   const metadata = await stat(output);
   if (!metadata.size) throw new Error("pg_dump produced an empty backup.");
   const sha256 = await fileSha256(output);

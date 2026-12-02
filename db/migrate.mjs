@@ -27,6 +27,10 @@ const pool = new pg.Pool({ connectionString, max: 1, connectionTimeoutMillis: 20
 const client = await pool.connect();
 try {
   await client.query("BEGIN");
+  // 并发迁移串行化：事务级 advisory lock 在提交/回滚时自动释放；lock_timeout 让等锁有界
+  // （否则多个实例同时迁移会无限互等或并发重复执行 DDL）。
+  await client.query("SET LOCAL lock_timeout = '5s'");
+  await client.query("SELECT pg_advisory_xact_lock(hashtext('junde-db-migrate'))");
   await client.query("CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())");
   for (const name of migrations) {
     const sql = await readFile(join(migrationsDir, name), "utf8");

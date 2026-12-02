@@ -4,11 +4,18 @@ import ExcelJS from "exceljs";
 
 export const XLSX_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
+// XML 1.0 非法控制字符：写进 XLSX 会产出非法 XML（Excel/WPS 打开报错），自由文本统一清洗。
+export const XML_ILLEGAL_CHARS = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g;
+// 公式注入前缀（与 CSV csvCell 同规则）：= + - @ 开头（含前置空白/Tab/CR）的单元格会被 Excel 当公式执行，
+// 前置单引号使其按文本展示；数字不处理（保持数值语义）。submission-export/dashboard-export 共用此实现。
+export const FORMULA_INJECTION_PREFIX = /^[\s\t\r]*[=+\-@]/;
+export const workbookCellText = (value) => (typeof value === "string" ? value.replace(XML_ILLEGAL_CHARS, "").replace(FORMULA_INJECTION_PREFIX, "'$&") : value);
+
 const addSheet = (workbook, name, headers, rows) => {
   const sheet = workbook.addWorksheet(name);
-  sheet.addRow(headers).font = { bold: true };
+  sheet.addRow(headers.map(workbookCellText)).font = { bold: true };
   sheet.getRow(1).eachCell((cell) => { cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFEFF1F3" } }; cell.border = { bottom: { style: "thin" } }; });
-  for (const row of rows) sheet.addRow(row);
+  for (const row of rows) sheet.addRow(row.map(workbookCellText));
   headers.forEach((header, index) => {
     let width = String(header).length * 2 + 4;
     for (let rowIndex = 2; rowIndex <= sheet.rowCount; rowIndex += 1) {

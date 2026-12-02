@@ -6,6 +6,8 @@ import { encrypt, hmac, normalizePhone } from "../../apps/api/src/auth/crypto.js
 import { seedRbac } from "../../db/seeds/rbac.mjs";
 import { uuidv7 } from "../../apps/api/src/ids.js";
 import { advanceCampaignOverdue, selectOverdueCampaigns } from "../../apps/api/src/campaign-state.js";
+import { runRetention } from "../../apps/worker/src/retention.js";
+import { runObjectReconciliation } from "../../apps/worker/src/object-reconciliation.js";
 
 import { assertIntegrationTestDatabase } from "../helpers/test-database-guard.mjs";
 
@@ -100,7 +102,7 @@ describe.sequential("worker overdue selection", () => {
     if (!pool) return;
     databaseLock = await pool.connect();
     await databaseLock.query("SELECT pg_advisory_lock(hashtext('junde-worker-overdue-selection-tests'))");
-    await pool.query("TRUNCATE auth_sessions, password_reset_tokens, phone_verification_challenges, rate_limit_buckets, inspector_registrations, user_roles, role_permissions, user_data_scopes, roles, permissions, users, questionnaire_templates, questionnaire_versions, questions, question_evidence_requirements, regions, stores, audit_campaigns, audit_assignments, survey_attempts, question_evidence_attachments, question_answer_edit_sessions RESTART IDENTITY CASCADE");
+    await pool.query("TRUNCATE auth_sessions, password_reset_tokens, phone_verification_challenges, rate_limit_buckets, inspector_registrations, user_roles, role_permissions, user_data_scopes, roles, permissions, users, questionnaire_templates, questionnaire_versions, questions, question_evidence_requirements, regions, stores, audit_campaigns, audit_assignments, survey_attempts, question_evidence_attachments, question_answer_edit_sessions, receipt_attachments, retention_runs, object_reconciliation_runs, system_job_runs RESTART IDENTITY CASCADE");
     await seedRbac(pool);
   });
   afterEach(async () => {
@@ -202,4 +204,120 @@ describe.sequential("worker overdue selection", () => {
     const persisted = await pool.query("SELECT a.status AS assignment_status,c.status AS campaign_status FROM audit_assignments a JOIN audit_campaigns c ON c.id=a.campaign_id WHERE c.id=$1", [campaignId]);
     expect(persisted.rows[0]).toMatchObject({ assignment_status: "assigned", campaign_status: "published" });
   });
+
+  test("retention takeover refreshes policy_version and records system_job_runs for metrics", async () => {
+    const staleId = uuidv7();
+    await pool.query("INSERT INTO retention_runs (id,policy_version,status,locked_by,lease_expires_at,started_at) VALUES ($1,'old-policy','running',$2,now()-interval '1 hour',now()-interval '2 hours')", [staleId, uuidv7()]);
+    expect(await runRetention({ pool, policyVersion: "new-policy" })).toMatchObject({ completed: true });
+    expect((await pool.query("SELECT policy_version,status FROM retention_runs WHERE id=$1", [staleId])).rows[0]).toMatchObject({ policy_version: "new-policy", status: "succeeded" });
+    expect((await pool.query("SELECT status FROM system_job_runs WHERE job='retention'")).rows).toHaveLength(1);
+  });
+
+  test("retention prunes stale worker heartbeats without deleting job completion records", async () => {
+    const oldHeartbeat = uuidv7();
+    const freshHeartbeat = uuidv7();
+    const oldRetention = uuidv7();
+    const oldBackup = uuidv7();
+    await pool.query(`INSERT INTO system_job_runs (id,job,status,completed_at,heartbeat_at) VALUES
+      ($1,'worker_heartbeat','completed',now()-interval '31 days',now()-interval '31 days'),
+      ($2,'worker_heartbeat','completed',now(),now()),
+      ($3,'retention','completed',now()-interval '31 days',now()-interval '31 days'),
+      ($4,'database_backup','completed',now()-interval '31 days',now()-interval '31 days')`, [oldHeartbeat, freshHeartbeat, oldRetention, oldBackup]);
+    expect(await runRetention({ pool, policyVersion: "cleanup-policy" })).toMatchObject({ completed: true });
+    expect((await pool.query("SELECT 1 FROM system_job_runs WHERE id=$1", [oldHeartbeat])).rows).toHaveLength(0);
+    expect((await pool.query("SELECT 1 FROM system_job_runs WHERE id=$1", [freshHeartbeat])).rows).toHaveLength(1);
+    // 只清心跳；retention / 备份的完成记录不得被误删。
+    expect((await pool.query("SELECT 1 FROM system_job_runs WHERE id=$1", [oldRetention])).rows).toHaveLength(1);
+    expect((await pool.query("SELECT 1 FROM system_job_runs WHERE id=$1", [oldBackup])).rows).toHaveLength(1);
+  });
+
+  test("retention releases its advisory lock and destroys the client when the job body throws", async () => {
+    const failing = failingPool({ failOn: (sql) => sql.includes("DELETE FROM auth_sessions") });
+    await expect(runRetention({ pool: failing.pool, policyVersion: "fail-policy" })).rejects.toMatchObject({ code: "INJECTED_BODY_FAILURE" });
+    expect(failing.releases).toContain(true);
+    expect(await advisoryLockFree("junde-retention-run")).toBe(true);
+    expect((await pool.query("SELECT status,error_code FROM retention_runs WHERE policy_version='fail-policy'")).rows[0]).toMatchObject({ status: "failed", error_code: "INJECTED_BODY_FAILURE" });
+    // 锁未泄漏：后续真实调用可以重新获取并完成。
+    expect(await runRetention({ pool, policyVersion: "fail-policy" })).toMatchObject({ completed: true });
+  });
+
+  test("object reconciliation releases its advisory lock and destroys the client when the job body throws", async () => {
+    const failing = failingPool({ failOn: (sql) => sql.includes("FROM question_evidence_attachments") });
+    await expect(runObjectReconciliation({ pool: failing.pool, cos: { verifyStoredObject: async () => ({}) }, policyVersion: "rec-fail", sampleSize: 10 })).rejects.toMatchObject({ code: "INJECTED_BODY_FAILURE" });
+    expect(failing.releases).toContain(true);
+    expect(await advisoryLockFree("junde-object-reconciliation-run")).toBe(true);
+    expect((await pool.query("SELECT status,error_code FROM object_reconciliation_runs WHERE policy_version='rec-fail'")).rows[0]).toMatchObject({ status: "failed", error_code: "INJECTED_BODY_FAILURE" });
+  });
+
+  test("object reconciliation skips cold archives, does not flag transient errors as damage, and cools down for an hour", async () => {
+    const { attachmentId } = await seedReceiptForReconciliation();
+    const cold = await runObjectReconciliation({ pool, cos: { verifyStoredObject: async () => { throw Object.assign(new Error("cold"), { code: "InvalidObjectState" }); } }, policyVersion: "rec-cold", sampleSize: 10 });
+    expect(cold).toMatchObject({ status: "succeeded", sampled: 1, matched: 0, mismatches: 0 });
+    expect((await pool.query("SELECT status,mismatch_count FROM object_reconciliation_runs WHERE policy_version='rec-cold'")).rows[0]).toMatchObject({ status: "succeeded", mismatch_count: 0 });
+
+    const transientCos = { verifyStoredObject: async () => { throw Object.assign(new Error("network"), { code: "ETIMEDOUT" }); } };
+    expect(await runObjectReconciliation({ pool, cos: transientCos, policyVersion: "rec-transient", sampleSize: 10 })).toMatchObject({ status: "failed", sampled: 1, matched: 0, mismatches: 0 });
+    expect((await pool.query("SELECT status,error_code,mismatch_count FROM object_reconciliation_runs WHERE policy_version='rec-transient'")).rows[0]).toMatchObject({ status: "failed", error_code: "OBJECT_RECONCILIATION_TRANSIENT_ERROR", mismatch_count: 0 });
+
+    // 当日失败进入冷却：一小时内不再重复下载同一批对象。
+    expect(await runObjectReconciliation({ pool, cos: transientCos, policyVersion: "rec-transient", sampleSize: 10 })).toEqual({ skipped: "cooldown" });
+    await pool.query("UPDATE object_reconciliation_runs SET completed_at=now()-interval '2 hours' WHERE policy_version='rec-transient'");
+    expect((await runObjectReconciliation({ pool, cos: transientCos, policyVersion: "rec-transient", sampleSize: 10 })).status).toBe("failed");
+
+    // cos-nodejs-sdk-v5 的服务端错误码在 error.error.Code：SlowDown 同样按瞬时错误处理，不计损坏。
+    const sdkCos = { verifyStoredObject: async () => { throw Object.assign(new Error("slow down"), { error: { Code: "SlowDown" } }); } };
+    expect(await runObjectReconciliation({ pool, cos: sdkCos, policyVersion: "rec-slowdown", sampleSize: 10 })).toMatchObject({ status: "failed", sampled: 1, matched: 0, mismatches: 0, transientErrors: 1 });
+    expect((await pool.query("SELECT error_code,mismatch_count FROM object_reconciliation_runs WHERE policy_version='rec-slowdown'")).rows[0]).toMatchObject({ error_code: "OBJECT_RECONCILIATION_TRANSIENT_ERROR", mismatch_count: 0 });
+    expect((await pool.query("SELECT status FROM receipt_attachments WHERE id=$1", [attachmentId])).rows[0].status).toBe("ready");
+  });
 });
+
+async function advisoryLockFree(lockName) {
+  const client = await pool.connect();
+  try {
+    const acquired = await client.query("SELECT pg_try_advisory_lock(hashtext($1)) acquired", [lockName]);
+    if (acquired.rows[0].acquired) await client.query("SELECT pg_advisory_unlock(hashtext($1))", [lockName]);
+    return acquired.rows[0].acquired;
+  } finally { client.release(); }
+}
+
+// 模拟任务体在取得会话级 advisory lock 之后抛错：连接必须被 release(true) 销毁，锁随连接释放。
+function failingPool({ failOn }) {
+  const releases = [];
+  return {
+    releases,
+    pool: {
+      connect: async () => {
+        const client = await pool.connect();
+        return {
+          query: async (sql, params) => {
+            if (failOn(String(sql))) throw Object.assign(new Error("injected body failure"), { code: "INJECTED_BODY_FAILURE" });
+            return client.query(sql, params);
+          },
+          release: (destroy) => { releases.push(destroy === true); client.release(destroy); },
+        };
+      },
+      query: async (sql, params) => {
+        if (failOn(String(sql))) throw Object.assign(new Error("injected body failure"), { code: "INJECTED_BODY_FAILURE" });
+        return pool.query(sql, params);
+      },
+    },
+  };
+}
+
+async function seedReceiptForReconciliation() {
+  const world = await seedSelectionWorld();
+  const suffix = randomUUID().slice(0, 8);
+  const campaignId = uuidv7();
+  await pool.query(`INSERT INTO audit_campaigns (id,business_no,name,store_id,starts_at,due_at,status,created_by)
+    VALUES ($1,$2,'对账任务',$3,now()-interval '1 hour',now()+interval '1 hour','in_progress',$4)`, [campaignId, `REC-C-${suffix}`, world.storeId, world.userId]);
+  const assignmentId = uuidv7();
+  await pool.query(`INSERT INTO audit_assignments (id,business_no,campaign_id,inspector_id,questionnaire_version_id,task_type,starts_at,due_at,budget_limit_cents,status,created_by)
+    VALUES ($1,$2,$3,$4,$5,'secret',now()-interval '1 hour',now()+interval '1 hour',0,'submitted',$6)`, [assignmentId, `REC-A-${suffix}`, campaignId, world.userId, world.versionId, world.userId]);
+  const attemptId = uuidv7();
+  await pool.query("INSERT INTO survey_attempts (id,assignment_id,questionnaire_version_id,mode,status,submitted_at) VALUES ($1,$2,$3,'secret','submitted',now())", [attemptId, assignmentId, world.versionId]);
+  const attachmentId = uuidv7();
+  await pool.query(`INSERT INTO receipt_attachments (id,attempt_id,client_file_id,display_order,storage_key,storage_version_id,upload_nonce,declared_content_type,declared_size_bytes,original_file_name,mime_type,size_bytes,sha256,status,verified_at,created_by)
+    VALUES ($1,$2,$3,1,'attempts/reconcile-w1.jpg','version-w1',$4,'image/jpeg',12,'reconcile-w1.jpg','image/jpeg',12,$5,'ready',now(),$6)`, [attachmentId, attemptId, uuidv7(), uuidv7(), "e".repeat(64), world.userId]);
+  return { attachmentId };
+}

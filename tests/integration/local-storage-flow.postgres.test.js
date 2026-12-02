@@ -294,4 +294,35 @@ describe.sequential("local storage full flow (postgres)", () => {
     expect(jobRow.rows[0].status).toBe("succeeded");
     await app.close();
   });
+
+  test("worker cleanup claims by next_attempt_at so a poisoned retry cannot starve a fresh job", async () => {
+    const world = await seedWorld(pool);
+    const versionId = (await pool.query("SELECT questionnaire_version_id FROM audit_assignments WHERE id=$1", [world.assignmentId])).rows[0].questionnaire_version_id;
+    const attemptId = uuidv7();
+    await pool.query("INSERT INTO survey_attempts (id,assignment_id,questionnaire_version_id,mode,status) VALUES ($1,$2,$3,'secret','draft')", [attemptId, world.assignmentId, versionId]);
+    const attachmentIds = [];
+    for (const [index, questionId] of [world.questionOne, world.questionTwo].entries()) {
+      const sessionId = uuidv7();
+      const attachmentId = uuidv7();
+      await pool.query("INSERT INTO question_answer_edit_sessions (id,attempt_id,question_id,base_answer_revision,status,expires_at) VALUES ($1,$2,$3,0,'expired',now()+interval '1 hour')", [sessionId, attemptId, questionId]);
+      await pool.query("INSERT INTO question_evidence_attachments (id,attempt_id,question_id,type,storage_key,edit_session_id,status) VALUES ($1,$2,$3,'image',$4,$5,'deleted')", [attachmentId, attemptId, questionId, `attempts/cleanup-order-${index}.jpg`, sessionId]);
+      attachmentIds.push(attachmentId);
+    }
+    const poisonId = uuidv7();
+    const freshId = uuidv7();
+    // 毒丸：重试次数多、创建时间最老；新行 next_attempt_at 更早。按 created_at 排序会先捞毒丸。
+    await pool.query(`INSERT INTO object_cleanup_jobs (id,attachment_id,storage_key,status,attempt_count,next_attempt_at,created_at) VALUES
+      ($1,$2,'attempts/cleanup-order-poison.jpg','retryable_failed',9,now()-interval '1 minute',now()-interval '3 days'),
+      ($3,$4,'attempts/cleanup-order-fresh.jpg','queued',0,now()-interval '30 minutes',now()-interval '1 hour')`, [poisonId, attachmentIds[0], freshId, attachmentIds[1]]);
+    const deleted = [];
+    const cleared = await runObjectCleanupJobs({
+      pool,
+      cos: { deleteObject: async (key) => { deleted.push(key); if (key === "attempts/cleanup-order-poison.jpg") throw Object.assign(new Error("poison"), { code: "OBJECT_DELETE_FAILED" }); } },
+      limit: 1,
+    });
+    expect(cleared).toBe(1);
+    expect(deleted).toEqual(["attempts/cleanup-order-fresh.jpg"]);
+    expect((await pool.query("SELECT status,attempt_count FROM object_cleanup_jobs WHERE id=$1", [freshId])).rows[0]).toMatchObject({ status: "succeeded" });
+    expect((await pool.query("SELECT status,attempt_count FROM object_cleanup_jobs WHERE id=$1", [poisonId])).rows[0]).toMatchObject({ status: "retryable_failed", attempt_count: 9 });
+  });
 });

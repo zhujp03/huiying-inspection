@@ -30,7 +30,8 @@ let forceKillTimer = null;
 // 真实存活判定：不能用 child.killed——它只表示「信号已成功发出」；忽略 SIGTERM 的进程
 // 发送后 killed=true 但仍在运行（exitCode/signalCode 仍为 null）。force 路径必须据此
 // 识别幸存者并补 SIGKILL，否则有界强杀永远跳过它们。
-const isAlive = (child) => child.exitCode === null && child.signalCode === null;
+// pid 守卫：spawn 失败（ENOENT）的子进程没有 pid，对它 kill 会作用到进程组（0），误杀 supervisor 全家。
+const isAlive = (child) => child.pid !== undefined && child.exitCode === null && child.signalCode === null;
 const killAll = (signal) => {
   for (const { child } of children) {
     if (isAlive(child)) {
@@ -67,14 +68,29 @@ const spawnChild = (name, scriptPath) => {
     env: process.env,
     stdio: ["ignore", "inherit", "inherit"],
   });
-  child.on("exit", (code, signal) => {
-    if (shuttingDown) return;
-    // 任一子进程在非关停阶段退出（即使 code=0）都视为整体失败：Render 会重启实例，
-    // 双进程（API+worker）状态必须始终成对存在，不允许单飞。
-    console.error(`[render] ${name} exited unexpectedly (code=${code}, signal=${signal})`);
-    shutdown("SIGTERM", true);
+  // spawn 失败（可执行文件缺失等）只发 "error" 不发 "exit"：不监听会以 unhandled 'error' 崩溃，
+  // waitAll 也永远等不到退出事件。exit/error 共用一次性 settle，避免重复收尾。
+  const exited = new Promise((resolveExit) => {
+    let settled = false;
+    const settle = () => { if (settled) return; settled = true; resolveExit(); };
+    child.once("exit", (code, signal) => {
+      if (!settled && !shuttingDown) {
+        // 任一子进程在非关停阶段退出（即使 code=0）都视为整体失败：Render 会重启实例，
+        // 双进程（API+worker）状态必须始终成对存在，不允许单飞。
+        console.error(`[render] ${name} exited unexpectedly (code=${code}, signal=${signal})`);
+        shutdown("SIGTERM", true);
+      }
+      settle();
+    });
+    child.once("error", (error) => {
+      if (!settled) {
+        console.error(`[render] ${name} failed to start (${error.message})`);
+        shutdown("SIGTERM", true);
+      }
+      settle();
+    });
   });
-  children.push({ name, child });
+  children.push({ name, child, exited });
   console.log(`[render] ${name} started (pid=${child.pid})`);
 };
 
@@ -85,7 +101,10 @@ process.on("SIGTERM", () => shutdown("SIGTERM"));
 process.on("SIGINT", () => shutdown("SIGINT"));
 
 // 全部子进程退出后 supervisor 才退出（携带首个失败子进程的退出码）。
-const waitAll = () => Promise.all(children.map(({ child }) => new Promise((resolveExit) => child.once("exit", resolveExit))));
+// 已退出的子进程不会再发 "exit"：先查退出状态再等未退出者，否则 waitAll 会永久挂起。
+// 注意 spawn 失败的子进程 pid 为空但 exitCode/signalCode 仍为 null——必须继续等 error settle，
+// 否则会在 error 事件派发前 process.exit(0)，把启动失败误报成成功。
+const waitAll = () => Promise.all(children.map(({ child, exited }) => (child.exitCode !== null || child.signalCode !== null ? Promise.resolve() : exited)));
 await waitAll();
 console.log(`[render] all children exited; supervisor exit code=${exitCode}`);
 process.exit(exitCode);

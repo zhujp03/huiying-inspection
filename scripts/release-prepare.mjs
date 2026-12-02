@@ -52,10 +52,15 @@ if (!run("contracts:generate", ["run", "contracts:generate"], root, true)) failu
 const adminBuild = spawnSync("npm", ["--prefix", "apps/admin", "run", "build"], { cwd: root, encoding: "utf8", env: { ...process.env, VITE_TENCENT_MAP_KEY: env.TENCENT_MAP_KEY || "", VITE_API_BASE_URL: env.PUBLIC_API_ORIGIN || "" }, stdio: "inherit" });
 if (adminBuild.status !== 0) failures.push("Admin 构建失败");
 
-// 6) 泄密扫描：小程序与 Admin 构建产物不得出现 Secret/密码/数据库 URL/COS 永久凭证
+// 5b) 构建探员端 H5（同源 /api，零域名规则由 apps/web/scripts/scan-dist.mjs 单独守护）
+const webBuild = spawnSync("npm", ["--prefix", "apps/web", "run", "build"], { cwd: root, encoding: "utf8", stdio: "inherit" });
+if (webBuild.status !== 0) failures.push("Web 构建失败");
+
+// 6) 泄密扫描：小程序、Admin/Web 构建产物不得出现 Secret/密码/数据库 URL/COS 永久凭证
 const scanTargets = [
   join(root, "apps/miniapp/miniprogram"),
   join(root, "apps/admin/dist"),
+  join(root, "apps/web/dist"),
   join(root, "apps/miniapp/miniprogram/runtime-config.generated.js"),
 ];
 const secretPatterns = [

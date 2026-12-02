@@ -3,6 +3,13 @@ import { parseReceiptLines } from "./receipt-parser.js";
 
 const RETRY_DELAY_SECONDS = 60;
 
+// 终态错误：OCR 响应/输入不可修复，或数据库校验（SQLSTATE 22 数据异常 / 23 约束冲突，
+// 如 quantity 越界、语句被拒）拒绝该结果。重试只会反复失败并继续消耗付费 OCR 调用。
+const isPermanentError = (error) => {
+  const code = String(error?.code || "");
+  return ["OCR_RESPONSE_INVALID", "OCR_OBJECT_INVALID"].includes(code) || /^(22|23)/.test(code);
+};
+
 const normalizeLines = (lines) => {
   if (!Array.isArray(lines) || lines.length > 2000) {
     const error = new Error("OCR response is invalid");
@@ -69,8 +76,7 @@ async function cancelIfNeeded(pool, jobId, workerId) {
 
 async function retryOrFail(pool, job, workerId, error) {
   const code = String(error?.code || "OCR_FAILED").slice(0, 100);
-  const permanent = code === "OCR_RESPONSE_INVALID" || code === "OCR_OBJECT_INVALID";
-  const exhausted = permanent || Number(job.attempt_count) >= Number(job.max_attempts);
+  const exhausted = isPermanentError(error) || Number(job.attempt_count) >= Number(job.max_attempts);
   await pool.query(`UPDATE receipt_ocr_jobs SET status=$3,locked_by=NULL,locked_at=NULL,lease_expires_at=NULL,heartbeat_at=now(),
     next_attempt_at=CASE WHEN $4 THEN now() ELSE now()+($5::text || ' seconds')::interval END,
     completed_at=CASE WHEN $4 THEN now() ELSE NULL END,failure_code=$6,failure_detail_redacted=NULL
@@ -88,7 +94,8 @@ async function persistResult(pool, job, workerId, attachmentResults) {
     if (current.cancellation_requested_at || current.attempt_status !== "draft") {
       await client.query("UPDATE receipt_ocr_jobs SET status='cancelled',locked_by=NULL,locked_at=NULL,lease_expires_at=NULL,heartbeat_at=now(),completed_at=now() WHERE id=$1", [job.id]);
       await client.query("COMMIT");
-      return false;
+      // 取消是用户主动终态，不能算成丢失租约。
+      return "cancelled";
     }
     let candidateCount = 0;
     let candidateOrder = 1;
@@ -127,7 +134,9 @@ async function runJob({ pool, cos, ocr, job, workerId, leaseSeconds }) {
     const lines = normalizeLines(await ocr.recognize(Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes)));
     results.push({ attachmentId: input.attachment_id, lines, candidates: parseReceiptLines(lines) });
   }
-  return (await persistResult(pool, job, workerId, results)) ? { completed: 1 } : { lostLease: 1 };
+  const persisted = await persistResult(pool, job, workerId, results);
+  if (persisted === true) return { completed: 1 };
+  return persisted === "cancelled" ? { cancelled: 1 } : { lostLease: 1 };
 }
 
 export async function runReceiptOcrJobs({ pool, cos, ocr, leaseSeconds = 300, limit = 1, maxConcurrency = 1 }) {
@@ -148,14 +157,15 @@ export async function runReceiptOcrJobs({ pool, cos, ocr, leaseSeconds = 300, li
         for (const [key, value] of Object.entries(outcome)) result[key] = (result[key] || 0) + value;
       } catch (error) {
         await retryOrFail(pool, job, workerId, error);
-        if (Number(job.attempt_count) >= Number(job.max_attempts) || ["OCR_RESPONSE_INVALID", "OCR_OBJECT_INVALID"].includes(error?.code)) result.failed += 1;
+        if (isPermanentError(error) || Number(job.attempt_count) >= Number(job.max_attempts)) result.failed += 1;
         else result.retried += 1;
       }
     }
   };
   await Promise.all(Array.from({ length: Math.min(concurrency, jobs.length) }, () => processOne()));
-  const queue = await pool.query(`SELECT count(*)::int count, COALESCE(max(now()-created_at), interval '0') oldest FROM receipt_ocr_jobs WHERE status IN ('queued','processing')`);
+  // interval 直接 Number() 会得到 NaN（node-pg 返回 PostgresInterval 对象），改在 SQL 里取 epoch 秒。
+  const queue = await pool.query(`SELECT count(*)::int count, COALESCE(EXTRACT(EPOCH FROM max(now()-created_at)), 0) oldest FROM receipt_ocr_jobs WHERE status IN ('queued','processing')`);
   result.queuedCount = queue.rows[0].count;
-  result.oldestQueuedAgeSeconds = Math.max(0, Math.round(Number(queue.rows[0].oldest) / 1000));
+  result.oldestQueuedAgeSeconds = Math.max(0, Math.round(Number(queue.rows[0].oldest)));
   return result;
 }

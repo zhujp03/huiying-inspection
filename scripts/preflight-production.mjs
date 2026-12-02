@@ -52,7 +52,8 @@ const dbResult = await new Promise((resolvePromise) => {
   const timer = setTimeout(() => { child.kill("SIGKILL"); resolvePromise({ ok: false, error: "数据库检查超时（15s）" }); }, 15000);
   child.stdout.on("data", (chunk) => { output += chunk; });
   child.stderr.on("data", (chunk) => { output += chunk; });
-  child.on("exit", () => { clearTimeout(timer); try { resolvePromise(JSON.parse(output.trim().split("\n").pop())); } catch { resolvePromise({ ok: false, error: `数据库检查异常：${output.slice(0, 200)}` }); } });
+  // "close"：stdout/stderr 全部读完才解析，防 "exit" 提前触发导致输出截断。
+  child.on("close", () => { clearTimeout(timer); try { resolvePromise(JSON.parse(output.trim().split("\n").pop())); } catch { resolvePromise({ ok: false, error: `数据库检查异常：${output.slice(0, 200)}` }); } });
   child.on("error", (error) => { clearTimeout(timer); resolvePromise({ ok: false, error: error.message }); });
 });
 if (dbResult.ok) {
@@ -95,8 +96,9 @@ if (dbResult.ok) {
   if (config.AUTH_SELF_SERVICE !== "disabled" && !config.CAPTCHA_APP_ID) failures.push("CAPTCHA_APP_ID 缺失（公开配置接口需要）");
   if (!config.TENCENT_MAP_KEY) failures.push("TENCENT_MAP_KEY 缺失（公开配置接口需要）");
 
-  // 6) Caddy 生产入口依赖：Admin 静态产物与证书邮箱
+  // 6) Caddy 生产入口依赖：Admin/Web 静态产物与证书邮箱
   if (!existsSync(resolve(root, "apps/admin/dist/index.html"))) failures.push("apps/admin/dist/index.html 缺失（先运行 npm run release:prepare 构建 Admin）");
+  if (!existsSync(resolve(root, "apps/web/dist/index.html"))) failures.push("apps/web/dist/index.html 缺失（先运行 npm run release:prepare 构建 Web）");
   if (!env.CADDY_EMAIL || /example\.|change-me|YOUR_/i.test(env.CADDY_EMAIL)) failures.push("CADDY_EMAIL 缺失或为占位值（Caddy ACME 证书申请邮箱）");
 
   if (failures.length > 0) {

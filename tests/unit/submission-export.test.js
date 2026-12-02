@@ -590,6 +590,29 @@ describe("submission export workbook", () => {
     const text = sheetText(workbook.getWorksheet("暗访评估表"));
     expect(text).toContain("=SUM(A1:A2)"); // 原文零丢失
     expect(text).toContain("+cmd|' /C calc'!A0");
+    // 公式前缀已中和（前置单引号），原文作为子串完整保留
+    expect(text).toContain("'=SUM(A1:A2)");
+    expect(text).toContain("'+cmd|' /C calc'!A0");
+  });
+
+  it("strips XML-illegal control characters from every free-text cell", async () => {
+    const control = "\x00\x01\x02\x08\x0B\x0C\x0E\x1F\x7F";
+    const model = buildModel({
+      scoreRows: [
+        scoreRow(1, { category: "env-x", text: `题干${control}文本`, answer: "unscored", awarded: 0, max: 5, categoryName: `环境${control}卫生` }),
+        scoreRow(2, { category: "svc-x", text: "服务题", awarded: 5, max: 5, categoryName: "为客服务" }),
+      ],
+      submission: { total_score: 5, max_score: 10, issue_count: 1, other_snapshot_json: { highlight: `闪光${control}点`, suggestion: `建议${control}` } },
+      remarks: { [questionId(1)]: `备注${control}内容` },
+    });
+    // 未清洗时工作簿 XML 含非法字符，重读会失败（或文本仍带控制字符）
+    const workbook = await workbookOf(model);
+    const joined = sheetText(workbook.getWorksheet("暗访评估表")) + sheetText(workbook.getWorksheet("作答明细"), 6);
+    expect(joined).not.toMatch(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/);
+    expect(joined).toContain("题干文本");
+    expect(joined).toContain("环境卫生");
+    expect(joined).toContain("闪光点");
+    expect(joined).toContain("备注内容");
   });
 
   it("carries the reference branding: worksheet logo, company header and odd/even footers", async () => {
@@ -761,6 +784,21 @@ describe("snapshot validation for historical reconstruction", () => {
     ]));
     expectScoresMissing(() => reconstructScoreRows(questions, "corrupt"));
     expectScoresMissing(() => reconstructScoreRows(questions, null));
+  });
+
+  it("rejects invalid residual scores on disabled questions instead of coercing them", () => {
+    // 停用题残留作答只参与总分重放：分值必须是真实保存的非负整数；null/""/布尔的 Number() 折算一律拒绝
+    const enabled = [questions[0]];
+    const snapshot = (awarded_score) => [
+      { question_id: "q-a", answer: "scored", awarded_score: 5 },
+      { question_id: "q-disabled", answer: "scored", awarded_score },
+    ];
+    for (const awarded_score of [null, "", false, true, 2.5, -1, "3", undefined, NaN]) {
+      expectScoresMissing(() => reconstructScoreRows(enabled, snapshot(awarded_score)));
+    }
+    // 合法残留分值照常计入总分重放（历史分类外得分调整口径不变）
+    const rows = reconstructScoreRows(enabled, snapshot(3), { expectedTotalScore: 8 });
+    expect(rows).toHaveLength(1);
   });
 
   it("replays a complete valid snapshot with wipe semantics and real category display names", () => {

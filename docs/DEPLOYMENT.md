@@ -38,7 +38,7 @@ cp .env.development.example .env           # 开发版模板（tencent 模式 + 
 ## 2. 发布准备
 
 ```bash
-npm run release:prepare            # 生成小程序 API Origin、构建 Admin、生成契约、泄密扫描
+npm run release:prepare            # 生成小程序 API Origin、构建 Admin 与 Web、生成契约、泄密扫描
 npm run release:prepare:check      # 无 .env 时用 .env.example 验证生成逻辑
 ```
 
@@ -111,8 +111,8 @@ DEPLOY_CONFIRM=yes npm run deploy:production
 - API/Worker/PostgreSQL/OCR 由 `ops/docker/docker-compose.production.yml` 编排；Caddy 是唯一公网入口（`ops/docker/Caddyfile`）。
 - `deploy:production` 自动向 Compose 传入 `--env-file`（根目录 `.env`）供 Caddy 域名与 `CADDY_EMAIL` 插值；
   手动执行 `docker compose` 时必须自带 `--env-file ../../.env`，否则 Caddy 因域名/邮箱为空而失败关闭。
-- Admin 静态产物由 `release:prepare` 构建（`apps/admin/dist`）并只读挂载给 Caddy 的 `/srv/admin`；
-  部署前必须已构建，否则 preflight 失败关闭。
+- Admin 与探员端 H5 静态产物由 `release:prepare` 构建（`apps/admin/dist`、`apps/web/dist`）并只读挂载给 Caddy 的
+  `/srv/admin`、`/srv/web`；部署前必须已构建，否则 preflight 失败关闭。
 - 健康检查：API 由 Compose healthcheck 探测 `/health/live`（postgres 用 `pg_isready`，OCR sidecar 用 `/ready`）。
   注意：Worker 的 Compose healthcheck 只是恒过的进程占位（`node -e "process.exit(0)"`），不反映业务健康；
   Worker 真实心跳以其周期写入 `system_job_runs` 为准，观测走 `/metrics` 或查询 `system_job_runs` 最近记录。
@@ -142,7 +142,9 @@ compose 编排，无需 PaddleOCR sidecar（省去约 2.5GiB 常驻内存），2
 ```bash
 curl https://<PUBLIC_API_ORIGIN>/health/live
 curl https://<PUBLIC_API_ORIGIN>/health/ready
-curl https://<PUBLIC_API_ORIGIN>/metrics          # Prometheus 文本格式
+# /metrics 已对公网阻断（Caddy 只放行私网/回环 remote_ip，公网返回 404）：
+# 在服务器本机或 compose 内网访问，例如从 caddy 容器直连 API：
+docker compose --env-file ../../.env -f ops/docker/docker-compose.production.yml exec caddy wget -qO- http://api:8787/metrics
 ```
 
 - 备份：`BACKUP_EXECUTION_CONFIRM=yes DATABASE_URL=... node ops/backup-database.mjs`（每日；35 天滚动）。

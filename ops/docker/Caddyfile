@@ -9,10 +9,19 @@
 # API（含 /api/*、/health/*、/metrics 仅内网场景见下）
 {$PUBLIC_API_ORIGIN} {
 	encode gzip
+	# 公网阻断 /metrics：只放行私网/回环（同机 Prometheus 或 compose 内网抓取），其余 404。
+	# 不信任 X-Forwarded-For：Caddy 是唯一公网入口，remote_ip 即真实客户端地址。
+	@metrics_external {
+		path /metrics /metrics/*
+		not remote_ip 127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 ::1/128 fc00::/7 fe80::/10
+	}
+	respond @metrics_external 404
 	header {
 		X-Content-Type-Options nosniff
 		X-Frame-Options DENY
 		Referrer-Policy strict-origin-when-cross-origin
+		# HSTS：全站强制定向 HTTPS。不加 preload：preload 列表移除代价高，需确认全部子域长期仅 HTTPS 后再单独启用。
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		Content-Security-Policy "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'"
 	}
 	reverse_proxy api:8787
@@ -28,6 +37,20 @@
 		X-Content-Type-Options nosniff
 		X-Frame-Options DENY
 		Referrer-Policy strict-origin-when-cross-origin
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		# Admin CSP：登录/数据看板（Recharts SVG + 腾讯地图）/门店地图/小票图片预览/导出下载。
+		# - 腾讯地图 GLJS 实测域名（2026-12-01）：SDK 本体 map.qq.com；JSONP 脚本 apikey/confinfo/overseactrl
+		#   .map.qq.com；瓦片与样式 XHR 到 *.map.gtimg.com / vectorsdk.map.qq.com；埋点 pr.map.qq.com；
+		#   地点搜索 apis.map.qq.com（TMap.service.Suggestion，以 <script> JSONP 注入）。
+		# - 'unsafe-eval' 为 zod v4 启动期特性探测（new Function("")）所必需：探测被 CSP 拦截时虽然
+		#   异常被吞掉、功能可用，但浏览器仍记录 securitypolicyviolation，实测无法在零违规前提下运行；
+		#   去除需改 package 契约层（不在本任务允许范围）。script-src-elem 另行收紧 <script> 元素来源，
+		#   内联脚本仍被阻断，unsafe-eval 不放宽脚本元素注入面。
+		# - img-src 放行 https:（COS 预签名小票/证据图，桶域名运行时下发不可硬编码）、data:/blob:（本地预览）；
+		# - media-src 同口径放行 https:/blob:（提交详情音频证据：COS 预签名链接或本地形态 API Origin）；
+		# - connect-src 放行 API Origin（release 构建的 VITE_API_BASE_URL）与地图服务的 XHR；
+		# - style-src 放行 'unsafe-inline'：Vite 产物与 Recharts 依赖内联样式；无用户输入进入样式路径。
+		Content-Security-Policy "default-src 'self'; script-src 'self' https://map.qq.com https://apis.map.qq.com https://apikey.map.qq.com https://confinfo.map.qq.com https://overseactrl.map.qq.com 'unsafe-eval'; script-src-elem 'self' https://map.qq.com https://apis.map.qq.com https://apikey.map.qq.com https://confinfo.map.qq.com https://overseactrl.map.qq.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; connect-src 'self' {$PUBLIC_API_ORIGIN} https://map.qq.com https://apis.map.qq.com https://vectorsdk.map.qq.com https://pr.map.qq.com https://mapstyle.qpic.cn https://*.map.gtimg.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
 	}
 }
 
@@ -43,6 +66,7 @@
 		X-Content-Type-Options nosniff
 		X-Frame-Options DENY
 		Referrer-Policy strict-origin-when-cross-origin
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		# 各指令理由见 docs/web/deployment.md 第 5.3 节。
 		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' https:; object-src 'none'; base-uri 'self'; form-action 'self'"
 	}

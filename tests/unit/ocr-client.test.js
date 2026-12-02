@@ -111,3 +111,39 @@ describe("createOcrClient tencent provider (mock fetch)", () => {
     await expect(ocr.recognize(Buffer.from("x"))).rejects.toMatchObject({ code: "OCR_NOT_CONFIGURED" });
   });
 });
+
+describe("createOcrClient paddle provider status mapping (mock fetch)", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const paddleConfig = { OCR_PROVIDER: "paddle", OCR_SERVICE_URL: "http://ocr:8080", OCR_REQUEST_TIMEOUT_MS: 5000 };
+  const paddleWith = (fetchMock) => {
+    vi.stubGlobal("fetch", fetchMock);
+    return createOcrClient(paddleConfig);
+  };
+
+  // 参数/媒体类 4xx 重试无意义，映射为 worker 视为终态的 OCR_RESPONSE_INVALID。
+  it.each([400, 413, 415, 422])("maps HTTP %i to the terminal OCR_RESPONSE_INVALID", async (status) => {
+    const ocr = paddleWith(vi.fn().mockResolvedValue({ ok: false, status, json: async () => ({}) }));
+    await expect(ocr.recognize(Buffer.from("x"))).rejects.toMatchObject({ code: "OCR_RESPONSE_INVALID" });
+  });
+
+  it("keeps 5xx and other non-2xx responses retryable with a coded error", async () => {
+    const ocr = paddleWith(vi.fn()
+      .mockResolvedValueOnce({ ok: false, status: 500, json: async () => ({}) })
+      .mockResolvedValueOnce({ ok: false, status: 429, json: async () => ({}) }));
+    await expect(ocr.recognize(Buffer.from("x"))).rejects.toMatchObject({ code: "OCR_UNAVAILABLE" });
+    await expect(ocr.recognize(Buffer.from("x"))).rejects.toMatchObject({ code: "OCR_UNAVAILABLE" });
+  });
+
+  it("maps network failures to retryable OCR_UNAVAILABLE instead of a bare TypeError", async () => {
+    const ocr = paddleWith(vi.fn().mockRejectedValue(new TypeError("fetch failed")));
+    const error = await ocr.recognize(Buffer.from("x")).catch((caught) => caught);
+    expect(error).toBeInstanceOf(Error);
+    expect(error).toMatchObject({ code: "OCR_UNAVAILABLE" });
+  });
+
+  it("maps an unparseable success body to OCR_RESPONSE_INVALID", async () => {
+    const ocr = paddleWith(vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => { throw new Error("bad json"); } }));
+    await expect(ocr.recognize(Buffer.from("x"))).rejects.toMatchObject({ code: "OCR_RESPONSE_INVALID" });
+  });
+});

@@ -18,8 +18,12 @@ async function claimJobs(pool, workerId, leaseSeconds, limit) {
 
 async function finish(pool, job, workerId, state) {
   const ready = state.status === "ready";
+  // restoring 不能把 lease 置 NULL：claimJobs 用 lease_expires_at<=now() 判断可轮询，NULL 恒假会让任务永久失联。
+  // 置为下次轮询时间（5 分钟后），到点可再次 claim，又不会每分钟重复 HEAD。
   const result = await pool.query(`UPDATE archive_restore_jobs SET status=$3,restore_expires_at=$4,completed_at=CASE WHEN $3='ready' THEN now() ELSE completed_at END,
-    failure_code=NULL,locked_by=NULL,locked_at=NULL,lease_expires_at=NULL WHERE id=$1 AND status='restoring' AND locked_by=$2`, [job.id, workerId, state.status, ready ? state.expiresAt || new Date(Date.now() + 24 * 60 * 60 * 1000) : null]);
+    failure_code=NULL,locked_by=NULL,locked_at=NULL,
+    lease_expires_at=CASE WHEN $3='restoring' THEN now()+INTERVAL '5 minutes' ELSE NULL END
+    WHERE id=$1 AND status='restoring' AND locked_by=$2`, [job.id, workerId, state.status, ready ? state.expiresAt || new Date(Date.now() + 24 * 60 * 60 * 1000) : null]);
   return result.rowCount === 1;
 }
 
