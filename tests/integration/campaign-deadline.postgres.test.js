@@ -161,24 +161,36 @@ describe.sequential("campaign questionnaire deadline", () => {
     await app.close();
   });
 
-  test("dish requirements reject not-yet-started and overdue assignments, and bump the campaign revision on success", async () => {
+  test("dish requirements are editable only before an assigned task starts, and always editable while draft", async () => {
     const world = await seedWorld(pool);
     const app = buildApp({ config, pool, logger: false, providers });
     const headers = await adminHeaders(app);
-    // 已发布但未到开始时间 → 409
+    // 已发布但未到开始时间 → 允许，父任务 revision +1（已发布指派只在开始前可调必点菜）
     const future = await createPublishedAssignment(app, headers, world, { startsAt: new Date(Date.now() + 10 * 60_000).toISOString(), dueAt: new Date(Date.now() + 70 * 60_000).toISOString(), campaignDueAt: new Date(Date.now() + 70 * 60_000).toISOString(), questionnaireDeadlineAt: new Date(Date.now() + 7_200_000).toISOString() });
     const notStarted = await putDishes(app, headers, future.assignmentId, future.assignmentRevision);
-    expect(notStarted.statusCode, notStarted.body).toBe(409);
-    // 已开始且未逾期 → 成功，父任务 revision +1
+    expect(notStarted.statusCode, notStarted.body).toBe(200);
+    expect(Number((await pool.query("SELECT revision FROM audit_campaigns WHERE id=$1", [future.campaignId])).rows[0].revision)).toBe(future.campaignRevision + 1);
+    // 已开始且未逾期 → 409 ASSIGNMENT_NOT_EDITABLE（与 PATCH 执行要求同一时间窗语义）
     const started = await createPublishedAssignment(app, headers, world, { startsAt: new Date(Date.now() - 10 * 60_000).toISOString(), dueAt: new Date(Date.now() + 60 * 60_000).toISOString(), campaignDueAt: new Date(Date.now() + 70 * 60_000).toISOString(), questionnaireDeadlineAt: new Date(Date.now() + 7_200_000).toISOString() });
     const saved = await putDishes(app, headers, started.assignmentId, started.assignmentRevision);
-    expect(saved.statusCode, saved.body).toBe(200);
-    expect(Number((await pool.query("SELECT revision FROM audit_campaigns WHERE id=$1", [started.campaignId])).rows[0].revision)).toBe(started.campaignRevision + 1);
+    expect(saved.statusCode, saved.body).toBe(409);
+    expect(saved.json().error.code).toBe("ASSIGNMENT_NOT_EDITABLE");
     // 逾期（同事务 advance 后 overdue）→ 409
     const overdue = await createPublishedAssignment(app, headers, world, { startsAt: new Date(Date.now() - 2 * 3_600_000).toISOString(), dueAt: new Date(Date.now() - 5 * 60_000).toISOString(), campaignStartsAt: new Date(Date.now() - 2 * 3_600_000).toISOString(), campaignDueAt: new Date(Date.now() + 60 * 60_000).toISOString(), questionnaireDeadlineAt: new Date(Date.now() + 7_200_000).toISOString() });
     const rejected = await putDishes(app, headers, overdue.assignmentId, overdue.assignmentRevision);
     expect(rejected.statusCode, rejected.body).toBe(409);
     expect(rejected.json().error.code).toBe("REVISION_CONFLICT");
+    // draft 指派属发布前配置：startsAt 已过也允许调整必点菜
+    const startsAt = new Date(Date.now() - 60 * 60_000).toISOString();
+    const dueAt = new Date(Date.now() + 60 * 60_000).toISOString();
+    const campaign = await app.inject({ method: "POST", url: "/api/admin/campaigns", headers: writeHeaders(headers), payload: { name: "草稿配菜任务", storeId: world.storeId, startsAt, dueAt, questionnaireDeadlineAt: new Date(Date.now() + 7_200_000).toISOString(), commonInstruction: "" } });
+    expect(campaign.statusCode, campaign.body).toBe(201);
+    const campaignId = campaign.json().campaign.id;
+    const assignment = await app.inject({ method: "POST", url: `/api/admin/campaigns/${campaignId}/assignments`, headers: writeHeaders(headers), payload: { inspectorId: world.inspectorId, questionnaireVersionId: world.versionId, taskType: "secret", startsAt, dueAt, budgetLimit: 0, receiptRequired: false, specialInstruction: "", campaignRevision: 0 } });
+    expect(assignment.statusCode, assignment.body).toBe(201);
+    const draftSaved = await putDishes(app, headers, assignment.json().id, Number(assignment.json().revision));
+    expect(draftSaved.statusCode, draftSaved.body).toBe(200);
+    expect(Number(draftSaved.json().revision)).toBe(1);
     await app.close();
   });
 

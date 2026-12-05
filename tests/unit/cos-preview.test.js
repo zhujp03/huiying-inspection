@@ -160,6 +160,24 @@ describe("COS SDK client cache", () => {
   });
 });
 
+describe("COS preview URL expiry", () => {
+  it("refuses to sign a preview with less than one second of credential lifetime", async () => {
+    // 凭证 01:00:00 过期，当前 00:59:59.500：按秒取整后 Expires=0，链接一生成即失效
+    const provider = createCosProvider(baseConfig, () => new Date("2026-07-24T00:59:59.500Z"));
+    await expect(provider.createPreviewUrl(key)).rejects.toMatchObject({ code: "COS_CREDENTIALS_EXPIRED", statusCode: 503, isBusinessError: true });
+    expect(lastCall("getObjectUrl")).toBeUndefined();
+  });
+
+  it("signs a positive integer Expires in seconds and keeps the preview disposition", async () => {
+    const provider = createCosProvider(baseConfig, () => now);
+    sdk.responses.getObjectUrl = [{ Url: "https://example.test/preview" }];
+    await provider.createPreviewUrl(key);
+    const params = lastCall("getObjectUrl").params;
+    expect(params.Expires).toBe(120);
+    expect(params.Query).toEqual({ "response-content-disposition": "inline" });
+  });
+});
+
 describe("COS export download URL expiry", () => {
   it("refuses to sign a link with less than one second of credential lifetime", async () => {
     const provider = createCosProvider(baseConfig, () => new Date("2026-07-24T00:59:59.500Z"));

@@ -1,10 +1,15 @@
-import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { describe, expect, it, vi } from "vitest";
 
 import { createShutdownHandler, createSingleFlight, isWorkerEntrypoint, runTasks } from "../../apps/worker/src/worker.js";
+
+const execFileAsync = promisify(execFile);
+const workerPath = fileURLToPath(new URL("../../apps/worker/src/worker.js", import.meta.url));
 
 // worker.js 顶层只有入口守卫（import 时不得启动池/定时器），本文件可安全导入。
 describe("worker scheduling helpers", () => {
@@ -85,4 +90,28 @@ describe("worker scheduling helpers", () => {
     expect(pool.end).toHaveBeenCalledTimes(1);
     expect(exit).toHaveBeenCalledTimes(1);
   });
+});
+
+// worker 入口兜底：main() 失败必须留结构化日志并以非零码退出，不能只留裸堆栈；
+// 子任务日志里的 error.code 一律可选链取值，避免非 Error 抛出时二次崩溃。
+describe("worker entrypoint failure handling", () => {
+  it("guards main() with a structured log and never reads error.code unguarded", async () => {
+    const source = await readFile(workerPath, "utf8");
+    expect(source).toContain("main().catch(");
+    expect(source).not.toContain("await main()");
+    expect(source).not.toMatch(/\berror\.code\b/);
+    // 9 处既有日志（含 L114-122 的 7 处）+ 入口兜底 1 处，全部可选链取值
+    expect(source.match(/\berror\?\.code\b/g)).toHaveLength(10);
+  });
+
+  it("exits non-zero with a structured log when the database is unreachable", async () => {
+    // 离线确定性：127.0.0.1:1 必然连接被拒，进程应快速失败退出（不依赖外部服务）。
+    const failure = await execFileAsync(process.execPath, [workerPath], {
+      env: { NODE_ENV: "test", DATABASE_URL: "postgres://worker:worker@127.0.0.1:1/junde_test" },
+      timeout: 10_000,
+    }).then(() => null, (error) => error);
+    expect(failure).not.toBeNull();
+    expect(failure.code).not.toBe(0);
+    expect(String(failure.stderr)).toContain("worker main failed");
+  }, 20_000);
 });

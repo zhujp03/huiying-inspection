@@ -138,7 +138,11 @@ export function CampaignWizard({ campaign, step: stepProp = 1, returnTo = "list"
         return { ...current, [source]: [...current[source], ...result.items.filter((item) => !seen.has(item.id))] };
       });
       setCursors((current) => ({ ...current, [source]: result.nextCursor ?? null }));
-    } catch (loadError) { setToast(loadError.message, "error"); }
+    } catch (loadError) {
+      // 会话失效：唤起重登遮罩（已加载选项保留，重登后可再点加载更多）；其余失败就地提示可重试。
+      if (loadError.kind === "session") { expire(); return; }
+      setToast(loadError.message, "error");
+    }
     finally { setLoadingMore((current) => ({ ...current, [source]: false })); }
   };
 
@@ -243,7 +247,11 @@ export function CampaignWizard({ campaign, step: stepProp = 1, returnTo = "list"
         onCampaignCreated?.(result.campaign.id, result.campaign.revision);
         setToast("任务草稿已创建，请继续指派探店员");
       }
-    } catch (saveError) { setError(saveError.message); }
+    } catch (saveError) {
+      // 会话失效：唤起重登遮罩（表单输入保留、步骤不推进），重登后可原位重试；其余失败就地报错。
+      if (saveError.kind === "session") { expire(); return; }
+      setError(saveError.message);
+    }
     finally { setBusy(false); }
   };
 
@@ -314,7 +322,11 @@ export function CampaignWizard({ campaign, step: stepProp = 1, returnTo = "list"
       setRows(seedRows(fresh));
       setRemovedRows([]);
       goStep(3);
-    } catch (saveError) { setError(saveError.message); }
+    } catch (saveError) {
+      // 会话失效：唤起重登遮罩（已保存到本地的指派行与任务 revision 保留），重登后可原位续跑；其余失败就地报错。
+      if (saveError.kind === "session") { expire(); return; }
+      setError(saveError.message);
+    }
     finally { setBusy(false); }
   };
 
@@ -342,7 +354,11 @@ export function CampaignWizard({ campaign, step: stepProp = 1, returnTo = "list"
       setRemovedRows([]);
       setToast("任务已发布，指派已同步到探店员日程");
       onClose(true);
-    } catch (publishError) { setError(publishError.message); }
+    } catch (publishError) {
+      // 会话失效：唤起重登遮罩（仍在第 3 步、不自动重试发布），重登后可原位重试；其余失败就地报错。
+      if (publishError.kind === "session") { expire(); return; }
+      setError(publishError.message);
+    }
     finally { setBusy(false); }
   };
   // 步骤切换 = 站内导航（push）：URL 携带 step，返回/前进可回到对应步；组件不卸载，输入保留。

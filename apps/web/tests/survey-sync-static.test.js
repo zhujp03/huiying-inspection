@@ -115,4 +115,37 @@ describe("SurveyPage 草稿同步时序契约（apps/web/src/pages/SurveyPage.js
     expect(loadBody).toContain("loadInProgressRef.current = false");
     expect(loadBody.indexOf("if (loadInProgressRef.current) return")).toBeGreaterThanOrEqual(0);
   });
+
+  it("C7-score 入队前先把目标题计入待补发集合（在途题未落库前也算待补发）", () => {
+    expect(scoreBody, "缺少 score 函数").toBeTruthy();
+    const addIndex = scoreBody.indexOf("pendingResyncRef.current.add(questionId)");
+    const enqueueIndex = scoreBody.indexOf("scoreQueueRef.current.then(");
+    expect(enqueueIndex, "score 必须把保存任务挂到串行队列").toBeGreaterThanOrEqual(0);
+    expect(addIndex, "入队前必须把该题加入 pendingResync（连点时前一题成功不得整体置已同步）").toBeGreaterThanOrEqual(0);
+    expect(addIndex, "pendingResync 入队必须先于保存任务入队").toBeLessThan(enqueueIndex);
+  });
+
+  it("C8-score 队列回调开头先做卸载守卫再发 saveAnswer", () => {
+    expect(scoreBody, "缺少 score 函数").toBeTruthy();
+    const callbackBody = braceBlock(scoreBody, "scoreQueueRef.current.then(");
+    expect(callbackBody, "缺少串行队列回调体").toBeTruthy();
+    const guardIndex = callbackBody.indexOf("if (unloadedRef.current) return;");
+    const saveIndex = callbackBody.indexOf("saveAnswer(");
+    expect(saveIndex, "缺少 saveAnswer 调用").toBeGreaterThanOrEqual(0);
+    expect(guardIndex, "队列回调开头必须有卸载守卫").toBeGreaterThanOrEqual(0);
+    expect(guardIndex, "卸载后排队中的后续题不得再发请求：守卫必须先于 saveAnswer").toBeLessThan(saveIndex);
+  });
+
+  it("C9-score 成功分支把该题移出待补发集合，再按清零与否决定整体置已同步", () => {
+    expect(scoreBody, "缺少 score 函数").toBeTruthy();
+    const tryBody = braceBlock(scoreBody, "try {");
+    expect(tryBody, "缺少保存任务 try 块").toBeTruthy();
+    const deleteIndex = tryBody.indexOf("pendingResyncRef.current.delete(questionId)");
+    const sizeGuard = tryBody.indexOf("pendingResyncRef.current.size === 0");
+    const saveIndex = tryBody.indexOf("await saveAnswer(");
+    expect(saveIndex, "缺少 saveAnswer 调用").toBeGreaterThanOrEqual(0);
+    expect(deleteIndex, "成功分支必须把该题移出待补发集合").toBeGreaterThanOrEqual(0);
+    expect(deleteIndex, "先移出该题再判断是否有遗留").toBeLessThan(sizeGuard);
+    expect(deleteIndex, "移出只在保存成功后执行").toBeGreaterThan(saveIndex);
+  });
 });

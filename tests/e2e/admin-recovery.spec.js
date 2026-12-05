@@ -24,8 +24,22 @@ async function login(page, username = "ops") {
   await expect(page.getByText("暗访执行工作台")).toBeVisible();
 }
 
+// 冷加载目标路由后再登录（不在挂载工作台后 page.goto 跳转，避免首页在途请求被导航中断的噪声）。
+async function loginAt(page, path, username = "ops") {
+  await page.goto(path);
+  await page.getByLabel("管理员账号").fill(username);
+  await page.getByLabel("密码").fill("correct-password");
+  await page.getByRole("button", { name: "登录" }).click();
+}
+
 function wizardStoreSelect(page, label) {
   return page.getByLabel(new RegExp(`^${label}`));
+}
+
+// 店名下拉是 SearchSelect（combobox）：选择 = 展开面板后按 data-value（storeId）点击选项。
+async function pickWizardStore(page, storeId) {
+  await wizardStoreSelect(page, "店名").click();
+  await page.getByRole("listbox", { name: "店名" }).locator(`[data-value="${storeId}"]`).click();
 }
 
 // 离线地图桩：TencentStoreMap 在 window.TMap 已存在时直接复用（不加载外网脚本），
@@ -734,6 +748,80 @@ test.describe("admin 会话过期与编辑器恢复", () => {
     await page.getByRole("button", { name: "确认清理" }).click();
     await expect(page.getByText("任务测试数据已清理")).toBeVisible();
     await expect(page.getByRole("row", { name: /已取消的测试任务/ })).toHaveCount(0);
+    await consoleCollector.expectClean();
+  });
+
+  test("向导第 1 步保存遇到会话过期：遮罩保活，重登后输入仍在、未推进步骤，手动重试创建成功", async ({ page }) => {
+    // allowHttpFailures: 4——重试成功后 onCampaignCreated replace 路由，向导重挂载的首屏 4 个请求可能在响应体
+    // 读取期间被卸载 abort，既有 client 把吞成 null 的响应记为契约校验日志（与 :68/:140 等注入式失败用例同口径）。
+    const consoleCollector = attachBusinessConsoleCollector(page, { allowSession401: true, allowHttpFailures: 4 });
+    await login(page);
+    await page.getByRole("button", { name: "探店任务" }).click();
+    await page.getByRole("button", { name: "新建探店任务" }).click();
+    await page.getByLabel("任务名称").fill("会话过期恢复暗访计划");
+    await wizardStoreSelect(page, "品牌").selectOption("1a6fd7a0-1111-4111-8111-000000000001");
+    await pickWizardStore(page, "store-one");
+    await page.getByLabel("探店开始日期").fill("2026-07-20");
+    await page.getByLabel("探店结束日期").fill("2026-07-20");
+    await page.getByLabel("探店开始时间").fill("10:00");
+    await page.getByLabel("探店结束时间").fill("14:00");
+    await page.getByLabel("问卷最终截止").fill("2026-07-20T20:00");
+    await page.getByLabel("共用说明").fill("会话过期恢复用例：输入必须保留。");
+    await page.request.post(fixtureControl, { data: { campaignCreateUnauthorized: 1, expireOnMe: 1 } }); // 401 建模真实失效：身份核对探测同样被拒
+    await page.getByRole("button", { name: "下一步：指派探店员" }).click();
+    // 保存 401：登录遮罩覆盖向导，不就地展示错误文案
+    await expect(page.getByRole("heading", { name: "登录已过期，请重新登录" })).toBeVisible();
+    await expect(page.getByLabel("任务名称")).toBeHidden();
+    await page.getByLabel("管理员账号").fill("ops");
+    await page.getByLabel("密码").fill("correct-password");
+    await page.getByRole("button", { name: "登录" }).click();
+    // 重登同一账号：现场恢复——仍在第 1 步、输入未丢、写操作未被自动重试
+    await expect(page.getByLabel("任务名称")).toHaveValue("会话过期恢复暗访计划");
+    await expect(page.getByLabel("共用说明")).toHaveValue("会话过期恢复用例：输入必须保留。");
+    await expect(page.getByRole("button", { name: "添加探店员" })).toHaveCount(0);
+    await expect(page.getByText("任务草稿已创建，请继续指派探店员")).toHaveCount(0);
+    // 手动重试：创建成功并进入第 2 步
+    await page.getByRole("button", { name: "下一步：指派探店员" }).click();
+    await expect(page.getByText("任务草稿已创建，请继续指派探店员")).toBeVisible();
+    await expect(page.getByRole("button", { name: "添加探店员" })).toBeVisible();
+    await consoleCollector.expectClean();
+  });
+
+  test("向导第 3 步发布遇到会话过期：遮罩保活，重登后仍在第 3 步，手动重试发布成功", async ({ page }) => {
+    const consoleCollector = attachBusinessConsoleCollector(page, { allowSession401: true });
+    await loginAt(page, "/admin/campaigns/campaign-one/edit?step=3");
+    await expect(page.getByRole("heading", { name: /指派明细/ })).toBeVisible();
+    await page.request.post(fixtureControl, { data: { campaignPublishUnauthorized: 1, expireOnMe: 1 } }); // 401 建模真实失效
+    await page.getByRole("button", { name: "确认并发布", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "登录已过期，请重新登录" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: /指派明细/ })).toBeHidden();
+    await page.getByLabel("管理员账号").fill("ops");
+    await page.getByLabel("密码").fill("correct-password");
+    await page.getByRole("button", { name: "登录" }).click();
+    // 重登同一账号：仍在第 3 步，发布未被自动重试
+    await expect(page.getByRole("heading", { name: /指派明细/ })).toBeVisible();
+    await expect(page.getByText("任务已发布，指派已同步到探店员日程")).toHaveCount(0);
+    await page.getByRole("button", { name: "确认并发布", exact: true }).click();
+    await expect(page.getByText("任务已发布，指派已同步到探店员日程")).toBeVisible();
+    await consoleCollector.expectClean();
+  });
+
+  test("向导第 2 步加载更多遇到会话过期：遮罩后重登可重新加载", async ({ page }) => {
+    const consoleCollector = attachBusinessConsoleCollector(page, { allowSession401: true });
+    await loginAt(page, "/admin/campaigns/campaign-one/edit?step=2");
+    const loadMoreUsers = page.getByRole("button", { name: /加载更多探店员/ });
+    await expect(loadMoreUsers).toBeVisible();
+    await page.request.post(fixtureControl, { data: { cursorPageUnauthorized: 1, expireOnMe: 1 } }); // 游标分页 401 + 身份核对探测同样被拒
+    await loadMoreUsers.click();
+    await expect(page.getByRole("heading", { name: "登录已过期，请重新登录" })).toBeVisible();
+    await page.getByLabel("管理员账号").fill("ops");
+    await page.getByLabel("密码").fill("correct-password");
+    await page.getByRole("button", { name: "登录" }).click();
+    // 重登后不显示就地错误（会话分支已接管），手动再点加载更多即成功加载到游标到底
+    await expect(loadMoreUsers).toBeVisible();
+    await expect(page.getByText("登录已失效，请重新登录")).toHaveCount(0);
+    await loadMoreUsers.click();
+    await expect(loadMoreUsers).toHaveCount(0);
     await consoleCollector.expectClean();
   });
 });

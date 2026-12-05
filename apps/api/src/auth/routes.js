@@ -390,6 +390,15 @@ export function registerAuthRoutes(app, { pool, config, passwordService, provide
     `SELECT count(DISTINCT ur.user_id)::int n FROM user_roles ur JOIN roles r ON r.id = ur.role_id
       JOIN users u ON u.id = ur.user_id AND u.status = 'approved_active'
       WHERE ur.revoked_at IS NULL AND r.code = ANY($1) AND ur.user_id <> $2`, [ADMIN_ROLE_CODES, excludeUserId])).rows[0].n;
+  // R2'：非超管对任何账号的改密/状态/角色/范围/停用/启用/删除，都要求目标「当前持有的全部有效权限」
+  // 是操作者权限并集的子集——否则普通全范围 admin 可直接重置/停用/删除 auditor 账号绕过 R2 提权。
+  const assertTargetPermissionsWithinOperator = async (client, operator, targetRoles) => {
+    if (operator.isSuperAdmin) return;
+    for (const roleCode of [...new Set(targetRoles)]) {
+      const required = await rolePermissionCodes(client, roleCode);
+      if (required.some((permission) => !operator.permissionCodes.has(permission))) throw businessError("FORBIDDEN", "无权管理权限超出自身范围的账号", 403);
+    }
+  };
   const scopeForbidden = () => { throw businessError("SCOPE_FORBIDDEN", "该数据不在你的管理范围内", 403); };
   // 解析并校验数据范围目标：region/store 必须存在（422），受限管理员必须被自身范围覆盖（403）；
   // self=true 时「扩大自己的范围」按自保护 422 处理（R4）。
@@ -413,7 +422,7 @@ export function registerAuthRoutes(app, { pool, config, passwordService, provide
     }
     throw businessError("SCOPE_REQUIRED", "请选择数据范围", 422);
   };
-  // 账号写操作保护规则（R1–R4 + 最后活跃管理员）：事务外非锁定预检与事务内 FOR UPDATE 后复核共用。
+  // 账号写操作保护规则（R1–R4 + R2' + 最后活跃管理员）：事务外非锁定预检与事务内 FOR UPDATE 后复核共用。
   // 返回本次角色是否真的变更、变更后是否仍持管理类角色、以及校验过的范围写入值。
   const assertAccountMutationAllowed = async (client, { session, operator, targetId, targetRoles, body, isSelf = false, checkLastAdmin = false }) => {
     const roleChange = body.kind !== undefined && !targetRoles.includes(body.kind);
@@ -421,6 +430,8 @@ export function registerAuthRoutes(app, { pool, config, passwordService, provide
     const targetIsAdmin = targetRoles.some(isAdminRole);
     // R1：非超管不得操作任何持有 super_admin 的账号（改密/状态/角色/范围/删除一律拦截）。
     if (!operator.isSuperAdmin && targetRoles.includes("super_admin")) throw businessError("FORBIDDEN", "无权操作超级管理员账号", 403);
+    // R2'：与是否改角色无关——目标当前持有的全部有效权限都必须在操作者权限内（建号路径 targetRoles=[] 自然通过）。
+    await assertTargetPermissionsWithinOperator(client, operator, targetRoles);
     // R3(c)：范围受限管理员不得操作其他管理类账号，只能管理探员。
     if (!operator.fullScope && !isSelf && targetIsAdmin) throw businessError("FORBIDDEN", "你没有权限管理其他管理员账号", 403);
     // R4：任何人不能修改自己的角色；停用/降级自己沿用既有保护。
@@ -604,8 +615,9 @@ export function registerAuthRoutes(app, { pool, config, passwordService, provide
       if (!current.rows[0]) throw businessError("USER_NOT_FOUND", "用户不存在", 404);
       const target = current.rows[0];
       const targetRoles = await activeRoleCodes(client, id);
-      // R1：非超管不得删除超管；R3(c)：范围受限管理员不得删除其他管理类账号。
+      // R1：非超管不得删除超管；R2'：目标当前权限必须落在操作者权限内；R3(c)：范围受限管理员不得删除其他管理类账号。
       if (!operator.isSuperAdmin && targetRoles.includes("super_admin")) throw businessError("FORBIDDEN", "无权操作超级管理员账号", 403);
+      await assertTargetPermissionsWithinOperator(client, operator, targetRoles);
       if (!operator.fullScope && targetRoles.some(isAdminRole)) throw businessError("FORBIDDEN", "你没有权限管理其他管理员账号", 403);
       if (targetRoles.some(isAdminRole) && (await remainingActiveAdminCount(client, id)) === 0) throw businessError("LAST_ADMIN_PROTECTED", "不能删除最后一名管理员", 422);
       // 只有「主体关系」才阻止删除：被指派的探店任务、提交记录、注册申请——记录本身就是关于这个人的。
@@ -688,8 +700,9 @@ export function registerAuthRoutes(app, { pool, config, passwordService, provide
       const current = await client.query("SELECT id,status FROM users WHERE id = $1 FOR UPDATE", [id]);
       if (!current.rows[0] || current.rows[0].status !== "approved_active") throw businessError("REVISION_CONFLICT", "内容已更新，请刷新后重试", 409);
       const targetRoles = await activeRoleCodes(client, id);
-      // R1/R3(c)：超管账号只有超管能停用；范围受限管理员不能停用其他管理类账号。
+      // R1/R2'/R3(c)：超管账号只有超管能停用；目标权限不得超出操作者；范围受限管理员不能停用其他管理类账号。
       if (!operator.isSuperAdmin && targetRoles.includes("super_admin")) throw businessError("FORBIDDEN", "无权操作超级管理员账号", 403);
+      await assertTargetPermissionsWithinOperator(client, operator, targetRoles);
       if (!operator.fullScope && targetRoles.some(isAdminRole)) throw businessError("FORBIDDEN", "你没有权限管理其他管理员账号", 403);
       if (targetRoles.some(isAdminRole) && (await remainingActiveAdminCount(client, id)) === 0) throw businessError("LAST_ADMIN_PROTECTED", "不能停用最后一名管理员", 422);
       const user = await client.query("UPDATE users SET status = 'disabled',disabled_at = now(),session_version = session_version + 1 WHERE id = $1 RETURNING id", [id]);
@@ -709,7 +722,9 @@ export function registerAuthRoutes(app, { pool, config, passwordService, provide
       const current = await client.query("SELECT id,status FROM users WHERE id = $1 FOR UPDATE", [id]);
       if (!current.rows[0] || current.rows[0].status !== "disabled") throw businessError("REVISION_CONFLICT", "内容已更新，请刷新后重试", 409);
       const targetRoles = await activeRoleCodes(client, id);
+      // R1/R2'/R3(c)：与 disable 同一套保护，避免先由超管停用再被普通 admin 启用。
       if (!operator.isSuperAdmin && targetRoles.includes("super_admin")) throw businessError("FORBIDDEN", "无权操作超级管理员账号", 403);
+      await assertTargetPermissionsWithinOperator(client, operator, targetRoles);
       if (!operator.fullScope && targetRoles.some(isAdminRole)) throw businessError("FORBIDDEN", "你没有权限管理其他管理员账号", 403);
       const user = await client.query("UPDATE users SET status = 'approved_active',disabled_at = NULL WHERE id = $1 RETURNING id", [id]);
       await client.query("UPDATE inspector_registrations SET status = 'approved_active',reviewed_at = now(),reviewed_by = $2,revision = revision + 1 WHERE user_id = $1 AND status = 'disabled'", [id, session.user_id]);

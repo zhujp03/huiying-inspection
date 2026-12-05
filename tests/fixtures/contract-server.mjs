@@ -305,6 +305,9 @@ const testControl = {
   regionsFailures: 0, // 区域列表 503（区域加载失败 → 重试）
   storeCreateInvalidResponse: 0, // 新建门店已落库但响应不可用（结果对账：内容一致才自动切换）
   dishRequirementsUnauthorized: 0, // 指派菜品步骤 401（第一段已保存：重试按检查点续跑）
+  campaignCreateUnauthorized: 0, // 新建任务 401（向导第 1 步保存中过期 → 重登后原位重试）
+  campaignPublishUnauthorized: 0, // 发布任务 401（向导第 3 步发布中过期 → 重登后原位重试）
+  cursorPageUnauthorized: 0, // 游标分页（加载更多）401（选择器加载更多中过期 → 重登后重新点击）
   logoutDelayMs: 0, // 登出响应延迟（被取代的迟到的登出用例）
   storeCreateNetworkDrops: 0, // >0 期间新建门店请求一律断连（跨登录迟到的网络失败用例）
   storeCreateNetworkDropDelayMs: 0, // 断连前的延迟毫秒
@@ -315,6 +318,12 @@ const testControl = {
 const resetTestControl = () => {
   for (const key of Object.keys(testControl)) testControl[key] = 0;
 };
+// 选择器「加载更多」的游标分页可注入 401（仅命中带 cursor 的请求，首屏加载不受影响）。
+function cursorPageUnauthorized(url) {
+  if (!url.searchParams.get("cursor") || testControl.cursorPageUnauthorized <= 0) return false;
+  testControl.cursorPageUnauthorized -= 1;
+  return true;
+}
 
 createServer(async (request, response) => {
   if (request.method === "OPTIONS") return send(response, 204, null);
@@ -458,6 +467,7 @@ createServer(async (request, response) => {
   }
   if (url.pathname === "/api/admin/regions" && request.method === "POST") { const body = await readBody(request); return send(response, 201, { region: { id: "region-new", name: body.name, code: body.code, active: true, revision: 1 } }); }
   if (url.pathname === "/api/admin/stores" && request.method === "GET") {
+    if (cursorPageUnauthorized(url)) return send(response, 401, { error: { code: "SESSION_EXPIRED", requestId: "fixture-request" } });
     const brandId = url.searchParams.get("brandId");
     const cityRegionId = url.searchParams.get("cityRegionId");
     const businessNo = url.searchParams.get("businessNo");
@@ -512,6 +522,7 @@ createServer(async (request, response) => {
     return send(response, 200, { store });
   }
   if (url.pathname === "/api/admin/users" && request.method === "GET") {
+    if (cursorPageUnauthorized(url)) return send(response, 401, { error: { code: "SESSION_EXPIRED", requestId: "fixture-request" } });
     if (url.searchParams.get("kind") === "admin") return send(response, 200, paged(url, adminAdminUsers));
     return send(response, 200, paged(url, adminInspectors));
   }
@@ -528,7 +539,11 @@ createServer(async (request, response) => {
     const campaigns = testControl.showCleanupCampaign ? adminCampaigns : adminCampaigns.filter((row) => row.id !== "campaign-clean");
     return send(response, 200, paged(url, campaigns));
   }
-  if (url.pathname === "/api/admin/campaigns" && request.method === "POST") { await readBody(request); return send(response, 201, { campaign: { id: "campaign-two", name: "新建探店任务", businessNo: "JD-NEW-001", storeName: "静安嘉里中心店", startsAt: "2026-07-19T10:00:00Z", dueAt: "2026-07-19T14:00:00Z", questionnaireDeadlineAt: "2026-07-19T20:00:00Z", status: "draft", revision: 1, assignmentCount: 0, overdueCount: 0 } }); }
+  if (url.pathname === "/api/admin/campaigns" && request.method === "POST") {
+    await readBody(request);
+    if (testControl.campaignCreateUnauthorized > 0) { testControl.campaignCreateUnauthorized -= 1; return send(response, 401, { error: { code: "SESSION_EXPIRED", requestId: "fixture-request" } }); }
+    return send(response, 201, { campaign: { id: "campaign-two", name: "新建探店任务", businessNo: "JD-NEW-001", storeName: "静安嘉里中心店", startsAt: "2026-07-19T10:00:00Z", dueAt: "2026-07-19T14:00:00Z", questionnaireDeadlineAt: "2026-07-19T20:00:00Z", status: "draft", revision: 1, assignmentCount: 0, overdueCount: 0 } });
+  }
   if (url.pathname === "/api/admin/campaigns/campaign-one" && request.method === "GET") return send(response, 200, { id: "campaign-one", name: "夏季门店服务品质暗访", storeId: "store-one", storeName: "静安嘉里中心店", startsAt: "2026-07-19T10:00:00Z", dueAt: "2026-07-19T14:00:00Z", questionnaireDeadlineAt: "2026-07-19T20:00:00Z", commonInstruction: "请保持自然就餐，重点观察高峰期服务。", status: "draft", revision: 3, locationVerified: true, overdueCount: 0, assignments: campaignAssignments.map(mergeAssignment) });
   // campaign-two（POST 创建的草稿）：详情可回读（向导创建后 URL replace 为 :id/edit，刷新走这里），
   // 指派 POST 落库到 campaignTwoAssignments，供 ?step=3 刷新后回显。
@@ -575,6 +590,12 @@ createServer(async (request, response) => {
     return send(response, 200, { deleted: true, counts: { assignments: 2, attempts: 2, receiptAttachments: 1, ocrJobs: 1 } });
   }
   if (/^\/api\/admin\/campaigns\/[^/]+$/.test(url.pathname) && request.method === "PATCH") { await readBody(request); return send(response, 200, { campaign: { id: url.pathname.split("/").pop(), name: "夏季门店服务品质暗访", businessNo: "JD-20260719-018", storeName: "静安嘉里中心店", startsAt: "2026-07-19T10:00:00Z", dueAt: "2026-07-19T14:00:00Z", questionnaireDeadlineAt: "2026-07-19T20:00:00Z", status: "draft", revision: 4, assignmentCount: 3, overdueCount: 0 } }); }
+  // 发布任务（向导第 3 步）：可注入 401；成功响应与通用变更响应同构。
+  if (/^\/api\/admin\/campaigns\/[^/]+\/publish$/.test(url.pathname) && request.method === "POST") {
+    await readBody(request);
+    if (testControl.campaignPublishUnauthorized > 0) { testControl.campaignPublishUnauthorized -= 1; return send(response, 401, { error: { code: "SESSION_EXPIRED", requestId: "fixture-request" } }); }
+    return send(response, 200, { status: "ok", revision: 4 });
+  }
   if (/^\/api\/admin\/campaigns\/[^/]+\/assignments$/.test(url.pathname) && request.method === "POST") { await readBody(request); return send(response, 201, { id: "assignment-two", revision: 1 }); }
   // 钉死契约：POST /api/admin/assignments/:id/extend —— AssignmentExtendSchema =
   // revision(必填，乐观锁) + reason(必填) + { dueAt?, questionnaireDeadlineAt? }；
@@ -636,7 +657,10 @@ createServer(async (request, response) => {
     return send(response, 200, { id: singleExportJobId, fileName: "暗访评估_静安嘉里中心店_周雨晴_20260719_55555555.xlsx", createdByName: "测试管理员", createdAt: "2026-09-05T08:00:00Z", status: "succeeded", downloadUrl: "https://exports.example.cos.test/signed-download" });
   }
   if (url.pathname === "/api/admin/exports/44444444-4444-4444-8444-444444444444" && request.method === "GET") return send(response, 200, { id: "44444444-4444-4444-8444-444444444444", fileName: "数据看板导出_2026-07-01_2026-08-31.xlsx", createdByName: "测试管理员", createdAt: "2026-09-05T08:00:00Z", status: "succeeded", downloadUrl: "https://exports.example.cos.test/signed-download" });
-  if (url.pathname === "/api/admin/questionnaire-versions" && request.method === "GET") return send(response, 200, paged(url, questionnaireVersions));
+  if (url.pathname === "/api/admin/questionnaire-versions" && request.method === "GET") {
+    if (cursorPageUnauthorized(url)) return send(response, 401, { error: { code: "SESSION_EXPIRED", requestId: "fixture-request" } });
+    return send(response, 200, paged(url, questionnaireVersions));
+  }
   const versionDetailMatch = url.pathname.match(/^\/api\/admin\/questionnaire-versions\/([^/]+)$/);
   if (versionDetailMatch && request.method === "GET") {
     const version = questionnaireVersions.find((item) => item.id === versionDetailMatch[1]);

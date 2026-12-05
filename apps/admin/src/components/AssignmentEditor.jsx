@@ -81,7 +81,11 @@ export function AssignmentEditor({ campaign, assignment, onCancel, onSaved, run 
         return { ...current, [source]: [...current[source], ...result.items.filter((item) => !seen.has(item.id))] };
       });
       setCursors((current) => ({ ...current, [source]: result.nextCursor ?? null }));
-    } catch (loadError) { setMessage(loadError.message); }
+    } catch (loadError) {
+      // 会话失效：唤起重登遮罩（表单与已加载选项保留）；其余失败就地提示可重试。
+      if (loadError.kind === "session") { expire(); return; }
+      setMessage(loadError.message);
+    }
     finally { setLoadingMore((current) => ({ ...current, [source]: false })); }
   };
 

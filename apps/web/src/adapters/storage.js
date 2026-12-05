@@ -4,6 +4,10 @@
 //
 // 语义：globalThis.localStorage 存在时持久化（JSON 序列化读写），否则以模块内内存 Map 兜底
 // （保证 node 测试环境可用）；读不到返回 null。
+// 事实源（多标签页）：localStorage 可读且 getItem 成功时它是唯一事实源——getItem 返回 null
+// 即"键确实不存在"（例如另一个标签页登出/401 已删），必须返回 null 并丢弃内存镜像，绝不复活旧会话。
+// 内存副本只在这三种降级场景参与读取：本标签页写/删失败后的 memoryOverrideKeys 覆盖标记、
+// localStorageOf() 不可用（node/隐私模式 getter 抛错）、getItem 抛错或 JSON 损坏。
 // 容灾（T4）：localStorage 在隐私模式/Safari 配额满时 setItem/getItem 会抛错，历史数据也可能
 // 是损坏 JSON；读写删一律 try/catch 并降级 memoryStorage，绝不把存储异常抛到页面导致白屏。
 // 写入同时镜像内存副本，localStorage 失败时本会话仍可读回。
@@ -40,7 +44,13 @@ export function readStorage(key) {
   if (localStorage) {
     try {
       const raw = localStorage.getItem(key);
-      if (raw !== null) return JSON.parse(raw);
+      if (raw === null) {
+        // localStorage 可读且键不存在：其他标签页已登出/401 删除，本标签页内存镜像必然过期，
+        // 一并丢弃后返回 null（不能回退内存副本，否则会复活旧会话）。
+        memoryStorage.delete(key);
+        return null;
+      }
+      return JSON.parse(raw);
     } catch {
       // 读取被拒（隐私模式）或 JSON 损坏：降级内存副本（可能为 null）。
     }

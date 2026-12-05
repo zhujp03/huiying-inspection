@@ -5,6 +5,7 @@ import { createPasswordService } from "../../apps/api/src/auth/passwords.js";
 import { encrypt, hmac, normalizePhone } from "../../apps/api/src/auth/crypto.js";
 import { seedRbac } from "../../db/seeds/rbac.mjs";
 import { uuidv7 } from "../../apps/api/src/ids.js";
+import { runObjectCleanupJobs } from "../../apps/worker/src/object-cleanup.js";
 
 import { assertIntegrationTestDatabase } from "../helpers/test-database-guard.mjs";
 
@@ -21,6 +22,7 @@ const config = {
 };
 const providers = { verifyCaptcha: async () => true, sendSms: async () => ({ messageId: "test-message" }) };
 let verifyObjectImpl = null;
+let deletedKeys = [];
 const storage = {
   newObjectSuffix: () => `suffix-${uuidv7()}`,
   // declared_size_bytes 是 bigint（pg 返回字符串）：路由必须显式 Number 后再交给存储层。
@@ -34,6 +36,7 @@ const storage = {
     return { sizeBytes: Number(args.expectedSizeBytes), mimeType: args.declaredContentType, sha256: "a".repeat(64), storageVersionId: "version-one", durationSeconds: null };
   },
   createPreviewUrl: async (key) => ({ url: `https://preview.example/${key}`, expiresAt: "2030-01-01T00:00:00.000Z" }),
+  deleteObject: async (key) => { deletedKeys.push(key); },
 };
 
 async function seedWorld(pool) {
@@ -84,10 +87,11 @@ const initPayload = (clientFileId, sizeBytes = 300) => ({ clientFileId, type: "a
 describe.sequential("evidence upload replay", () => {
   beforeEach(async () => {
     verifyObjectImpl = null;
+    deletedKeys = [];
     if (!pool) return;
     databaseLock = await pool.connect();
     await databaseLock.query("SELECT pg_advisory_lock(hashtext('junde-evidence-upload-replay-tests'))");
-    await pool.query("TRUNCATE auth_sessions, password_reset_tokens, phone_verification_challenges, rate_limit_buckets, inspector_registrations, user_roles, role_permissions, user_data_scopes, roles, permissions, users, questionnaire_templates, questionnaire_versions, questions, question_evidence_requirements, regions, stores, audit_campaigns, audit_assignments, survey_attempts, question_evidence_attachments, question_answer_edit_sessions RESTART IDENTITY CASCADE");
+    await pool.query("TRUNCATE object_cleanup_jobs, auth_sessions, password_reset_tokens, phone_verification_challenges, rate_limit_buckets, inspector_registrations, user_roles, role_permissions, user_data_scopes, roles, permissions, users, questionnaire_templates, questionnaire_versions, questions, question_evidence_requirements, regions, stores, audit_campaigns, audit_assignments, survey_attempts, question_evidence_attachments, question_answer_edit_sessions RESTART IDENTITY CASCADE");
     await seedRbac(pool);
   });
   afterEach(async () => {
@@ -190,6 +194,96 @@ describe.sequential("evidence upload replay", () => {
     expect(completed.statusCode, completed.body).toBe(409);
     expect(completed.json().error.code).toBe("EDIT_SESSION_EXPIRED");
     const row = (await pool.query("SELECT status,verification_locked_by,verification_lease_expires_at FROM question_evidence_attachments WHERE id=$1", [initialized.json().attachmentId])).rows[0];
+    expect(row.status).toBe("failed");
+    expect(row.verification_locked_by).toBeNull();
+    expect(row.verification_lease_expires_at).toBeNull();
+    await app.close();
+  });
+
+  test("failed reset enqueues the old storage key, and a later soft delete repoints the job to the new key", async () => {
+    const world = await seedWorld(pool);
+    const app = buildApp({ config, pool, logger: false, providers, storage });
+    const { inspectorHeaders, attemptId } = await inspectorAttempt(app, world.assignmentId);
+    const created = await app.inject({ method: "POST", url: editSessionUrl(attemptId, world.questionId), headers: inspectorHeaders, payload: { baseAnswerRevision: 0, targetAnswer: "unscored" } });
+    expect(created.statusCode, created.body).toBe(200);
+    const editSessionId = created.json().id;
+    const url = uploadUrl(attemptId, world.questionId, editSessionId);
+    const clientFileId = uuidv7();
+    const initialized = await app.inject({ method: "POST", url, headers: inspectorHeaders, payload: initPayload(clientFileId, 401) });
+    expect(initialized.statusCode, initialized.body).toBe(201);
+    const attachmentId = initialized.json().attachmentId;
+    const oldKey = (await pool.query("SELECT storage_key FROM question_evidence_attachments WHERE id=$1", [attachmentId])).rows[0].storage_key;
+    // 校验失败 → failed；重试 init 会轮换 storage_key，旧对象可能已写入，必须入队回收。
+    await pool.query("UPDATE question_evidence_attachments SET status='failed' WHERE id=$1", [attachmentId]);
+    const reset = await app.inject({ method: "POST", url, headers: inspectorHeaders, payload: initPayload(clientFileId, 401) });
+    expect(reset.statusCode, reset.body).toBe(200);
+    expect(reset.json().attachmentId).toBe(attachmentId);
+    const newKey = (await pool.query("SELECT storage_key,status FROM question_evidence_attachments WHERE id=$1", [attachmentId])).rows[0];
+    expect(newKey.storage_key).not.toBe(oldKey);
+    expect(newKey.status).toBe("staged_uploading");
+    expect((await pool.query("SELECT storage_key,status FROM object_cleanup_jobs WHERE attachment_id=$1", [attachmentId])).rows[0]).toMatchObject({ storage_key: oldKey, status: "queued" });
+    // worker 回收的是轮换前的旧对象，且不触碰仍在使用的附件行。
+    expect(await runObjectCleanupJobs({ pool, cos: storage })).toBe(1);
+    expect(deletedKeys).toEqual([oldKey]);
+    expect((await pool.query("SELECT status FROM object_cleanup_jobs WHERE attachment_id=$1", [attachmentId])).rows[0].status).toBe("succeeded");
+    expect((await pool.query("SELECT storage_key,status FROM question_evidence_attachments WHERE id=$1", [attachmentId])).rows[0]).toMatchObject({ storage_key: newKey.storage_key, status: "staged_uploading" });
+    // 新 key 上传成功后再取消会话软删：清理任务行必须 upsert 重指向新 key（DO NOTHING 会把新 key 吞掉）。
+    const completed = await app.inject({ method: "POST", url: `${url}/${attachmentId}/complete`, headers: inspectorHeaders, payload: { uploadToken: reset.json().uploadToken, sizeBytes: 401, durationSeconds: 5 } });
+    expect(completed.statusCode, completed.body).toBe(200);
+    expect((await app.inject({ method: "POST", url: `${editSessionUrl(attemptId, world.questionId)}/${editSessionId}/cancel`, headers: inspectorHeaders })).statusCode).toBe(200);
+    expect((await pool.query("SELECT storage_key,status FROM object_cleanup_jobs WHERE attachment_id=$1", [attachmentId])).rows[0]).toMatchObject({ storage_key: newKey.storage_key, status: "queued" });
+    deletedKeys = [];
+    expect(await runObjectCleanupJobs({ pool, cos: storage })).toBe(1);
+    expect(deletedKeys).toEqual([newKey.storage_key]);
+    await app.close();
+  });
+
+  test("complete releases the verification lease when finalization fails with a non-lock error", async () => {
+    const world = await seedWorld(pool);
+    const app = buildApp({ config, pool, logger: false, providers, storage });
+    const { inspectorHeaders, attemptId } = await inspectorAttempt(app, world.assignmentId);
+    const created = await app.inject({ method: "POST", url: editSessionUrl(attemptId, world.questionId), headers: inspectorHeaders, payload: { baseAnswerRevision: 0, targetAnswer: "unscored" } });
+    expect(created.statusCode, created.body).toBe(200);
+    const editSessionId = created.json().id;
+    const url = uploadUrl(attemptId, world.questionId, editSessionId);
+    const initialized = await app.inject({ method: "POST", url, headers: inspectorHeaders, payload: initPayload(uuidv7(), 402) });
+    expect(initialized.statusCode, initialized.body).toBe(201);
+    const attachmentId = initialized.json().attachmentId;
+    // 校验完成后落库撞 upload_nonce：抛 EVIDENCE_VERIFY_STALE（非锁定/过期类），租约必须立刻释放，否则重试只会一直 202。
+    verifyObjectImpl = async (args) => {
+      await pool.query("UPDATE question_evidence_attachments SET upload_nonce=gen_random_uuid() WHERE id=$1", [attachmentId]);
+      return { sizeBytes: Number(args.expectedSizeBytes), mimeType: args.declaredContentType, sha256: "b".repeat(64), storageVersionId: null, durationSeconds: null };
+    };
+    const completed = await app.inject({ method: "POST", url: `${url}/${attachmentId}/complete`, headers: inspectorHeaders, payload: { uploadToken: initialized.json().uploadToken, sizeBytes: 402, durationSeconds: 5 } });
+    expect(completed.statusCode, completed.body).toBe(409);
+    expect(completed.json().error.code).toBe("EVIDENCE_VERIFY_STALE");
+    const row = (await pool.query("SELECT status,verification_locked_by,verification_lease_expires_at FROM question_evidence_attachments WHERE id=$1", [attachmentId])).rows[0];
+    // 非确定性失败不置 failed：保留 staged_uploading，客户端可用同一凭据重试。
+    expect(row.status).toBe("staged_uploading");
+    expect(row.verification_locked_by).toBeNull();
+    expect(row.verification_lease_expires_at).toBeNull();
+    await app.close();
+  });
+
+  test("complete still marks the attachment failed on a deterministic lock error while releasing the lease", async () => {
+    const world = await seedWorld(pool);
+    const app = buildApp({ config, pool, logger: false, providers, storage });
+    const { inspectorHeaders, attemptId } = await inspectorAttempt(app, world.assignmentId);
+    const created = await app.inject({ method: "POST", url: editSessionUrl(attemptId, world.questionId), headers: inspectorHeaders, payload: { baseAnswerRevision: 0, targetAnswer: "unscored" } });
+    expect(created.statusCode, created.body).toBe(200);
+    const editSessionId = created.json().id;
+    const url = uploadUrl(attemptId, world.questionId, editSessionId);
+    const initialized = await app.inject({ method: "POST", url, headers: inspectorHeaders, payload: initPayload(uuidv7(), 403) });
+    expect(initialized.statusCode, initialized.body).toBe(201);
+    const attachmentId = initialized.json().attachmentId;
+    verifyObjectImpl = async (args) => {
+      await pool.query("UPDATE audit_assignments SET status='overdue' WHERE id=$1", [world.assignmentId]);
+      return { sizeBytes: Number(args.expectedSizeBytes), mimeType: args.declaredContentType, sha256: "d".repeat(64), storageVersionId: null, durationSeconds: null };
+    };
+    const completed = await app.inject({ method: "POST", url: `${url}/${attachmentId}/complete`, headers: inspectorHeaders, payload: { uploadToken: initialized.json().uploadToken, sizeBytes: 403, durationSeconds: 5 } });
+    expect(completed.statusCode, completed.body).toBe(409);
+    expect(completed.json().error.code).toBe("QUESTIONNAIRE_LOCKED");
+    const row = (await pool.query("SELECT status,verification_locked_by,verification_lease_expires_at FROM question_evidence_attachments WHERE id=$1", [attachmentId])).rows[0];
     expect(row.status).toBe("failed");
     expect(row.verification_locked_by).toBeNull();
     expect(row.verification_lease_expires_at).toBeNull();

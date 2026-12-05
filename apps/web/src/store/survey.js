@@ -7,7 +7,8 @@
 //   suggestion:"", receiptRecovery:{pendingReceipts:[],jobId:null,applyKey:null,appliedJobId:null},
 //   revision: meta.revision }；否则返回存值。
 // - peekDraft(meta)：读原始值（不做 revision 过滤），非对象返回 null。
-// - saveDraft(meta, patch)：合并 + synced:false + savedAt + registerDraftKey。
+// - saveDraft(meta, patch)：合并 + 带走存值的 receiptRecovery/highlights（patch 显式传入优先）
+//   + synced:false + savedAt + registerDraftKey。
 // - markDraftSynced(meta, revision)：写 synced:true 与新 revision + registerDraftKey。
 // - advanceDraftRevision(meta, revision)：仅推进 revision（synced 不动）——单题补发成功
 //   但草稿仍有未补发题时的"部分同步"语义，补发全部完成才允许 markDraftSynced。
@@ -38,7 +39,15 @@ export function peekDraft(meta) {
 
 export function saveDraft(meta, patch) {
   const { userId, key } = identity(meta);
-  const next = { ...getDraft(meta), ...patch, revision: meta.revision, synced: false, savedAt: new Date().toISOString() };
+  const stored = readStorage(key);
+  // revision 已前进时 getDraft 返回空默认值；receiptRecovery/highlights 由其他照片页维护，
+  // 问卷页保存答案或其他字段时不得把它们清掉（重进问卷页/菜品页仍要能继续恢复与上传）。
+  const carried = {};
+  if (stored && typeof stored === "object") {
+    if (Array.isArray(stored.highlights)) carried.highlights = stored.highlights;
+    if (stored.receiptRecovery && typeof stored.receiptRecovery === "object" && !Array.isArray(stored.receiptRecovery)) carried.receiptRecovery = stored.receiptRecovery;
+  }
+  const next = { ...getDraft(meta), ...carried, ...patch, revision: meta.revision, synced: false, savedAt: new Date().toISOString() };
   writeStorage(key, next);
   registerDraftKey(userId, key);
   return next;

@@ -176,17 +176,87 @@ describe.sequential("user management hierarchy and account safety", () => {
     expect(createAuditor.json().error.code).toBe("FORBIDDEN");
     const createAdmin = await createUser(app, plain, baseCreate({ kind: "admin", username: "NewAdmin", phone: nextPhone() }));
     expect(createAdmin.statusCode, createAdmin.body).toBe(201);
+    // R2'：目标当前持有的 auditor 权限（audit:read）超出普通 admin，升级为 admin 同样被拒。
     const promoteAuditor = await patchUser(app, plain, auditorTarget, { kind: "admin" });
-    expect(promoteAuditor.statusCode, promoteAuditor.body).toBe(200);
-    expect(await activeRoles(auditorTarget)).toEqual(["admin"]);
+    expect(promoteAuditor.statusCode).toBe(403);
+    expect(promoteAuditor.json().error.code).toBe("FORBIDDEN");
+    expect(await activeRoles(auditorTarget)).toEqual(["auditor"]);
     const demoteAdmin = await patchUser(app, plain, adminTarget, { kind: "auditor" });
     expect(demoteAdmin.statusCode).toBe(403);
     expect(demoteAdmin.json().error.code).toBe("FORBIDDEN");
     expect(await activeRoles(adminTarget)).toEqual(["admin"]);
 
     const dual = await loginAdmin(app, "DualAdmin");
+    const dualPromote = await patchUser(app, dual, auditorTarget, { kind: "admin" });
+    expect(dualPromote.statusCode, dualPromote.body).toBe(200);
+    expect(await activeRoles(auditorTarget)).toEqual(["admin"]);
     const dualCreate = await createUser(app, dual, baseCreate({ kind: "auditor", username: "DualAuditor", phone: nextPhone() }));
     expect(dualCreate.statusCode, dualCreate.body).toBe(201);
+    await app.close();
+  });
+
+  test("R2'：普通全范围 admin 重置 auditor 密码/停用/启用/删除/降级均 403 且状态不变", async () => {
+    await seedUser({ username: "SuperRoot", roles: ["super_admin"] });
+    await seedUser({ username: "PlainAdmin", roles: ["admin"] });
+    const peerAdmin = await seedUser({ username: "PeerAdmin", roles: ["admin"] });
+    const auditorTarget = await seedUser({ username: "AuditorTarget", roles: ["auditor"], displayName: "审计员本人" });
+    const inspectorTarget = await seedUser({ username: "PlainInspector", roles: ["inspector"], scopes: [] });
+    const district = await seedRegion("范围区", "110106", 3);
+    const app = buildApp({ config, pool, logger: false, providers });
+    const plain = await loginAdmin(app, "PlainAdmin");
+    const superOp = await loginAdmin(app, "SuperRoot");
+
+    const expectDenied = (response) => {
+      expect(response.statusCode, response.body).toBe(403);
+      expect(response.json().error.code).toBe("FORBIDDEN");
+    };
+    const auditorSnapshot = async () => ({
+      status: (await pool.query("SELECT status FROM users WHERE id = $1", [auditorTarget])).rows[0].status,
+      roles: await activeRoles(auditorTarget),
+      scopes: await activeScopes(auditorTarget),
+    });
+
+    // 改密/改资料/改状态/降级/改范围：全部 403，且目标保持原状。
+    expectDenied(await patchUser(app, plain, auditorTarget, { password: "Another-secure-pass" }));
+    const oldPasswordLogin = await app.inject({ method: "POST", url: "/api/admin/auth/login", payload: { username: "AuditorTarget", password: PASSWORD } });
+    expect(oldPasswordLogin.statusCode, oldPasswordLogin.body).toBe(200);
+    expectDenied(await patchUser(app, plain, auditorTarget, { displayName: "被篡改" }));
+    expectDenied(await patchUser(app, plain, auditorTarget, { status: "disabled" }));
+    expectDenied(await patchUser(app, plain, auditorTarget, { kind: "inspector" }));
+    expectDenied(await patchUser(app, plain, auditorTarget, { scopeType: "region", regionId: district }));
+    expect(await auditorSnapshot()).toEqual({ status: "approved_active", roles: ["auditor"], scopes: [expect.objectContaining({ scope_type: "all" })] });
+    expect((await pool.query("SELECT display_name FROM users WHERE id = $1", [auditorTarget])).rows[0].display_name).toBe("审计员本人");
+
+    expectDenied(await disableUser(app, plain, auditorTarget));
+    expect((await auditorSnapshot()).status).toBe("approved_active");
+
+    // 由超管停用后，普通 admin 的 enable 同样被拒且保持停用。
+    const superDisable = await disableUser(app, superOp, auditorTarget);
+    expect(superDisable.statusCode, superDisable.body).toBe(200);
+    expectDenied(await enableUser(app, plain, auditorTarget));
+    expect((await auditorSnapshot()).status).toBe("disabled");
+
+    expectDenied(await deleteUser(app, plain, auditorTarget));
+    expect((await pool.query("SELECT 1 FROM users WHERE id = $1", [auditorTarget])).rowCount).toBe(1);
+    expect(await activeRoles(auditorTarget)).toEqual(["auditor"]);
+
+    // 对照组：权限集相同的管理员、无权限码的探员不受影响。
+    const adminReset = await patchUser(app, plain, peerAdmin, { password: "Peer-secure-pass" });
+    expect(adminReset.statusCode, adminReset.body).toBe(200);
+    const inspectorReset = await patchUser(app, plain, inspectorTarget, { password: "Inspector-secure-pass" });
+    expect(inspectorReset.statusCode, inspectorReset.body).toBe(200);
+    const inspectorLogin = await app.inject({ method: "POST", url: "/api/auth/login", payload: { username: "PlainInspector", password: "Inspector-secure-pass" } });
+    expect(inspectorLogin.statusCode, inspectorLogin.body).toBe(200);
+    expect((await disableUser(app, plain, inspectorTarget)).statusCode).toBe(200);
+    expect((await enableUser(app, plain, inspectorTarget)).statusCode).toBe(200);
+
+    // 超管对 auditor 的改密/启用/删除不受影响。
+    const superReset = await patchUser(app, superOp, auditorTarget, { password: "Super-reset-pass" });
+    expect(superReset.statusCode, superReset.body).toBe(200);
+    const superEnable = await enableUser(app, superOp, auditorTarget);
+    expect(superEnable.statusCode, superEnable.body).toBe(200);
+    const superDelete = await deleteUser(app, superOp, auditorTarget);
+    expect(superDelete.statusCode, superDelete.body).toBe(200);
     await app.close();
   });
 

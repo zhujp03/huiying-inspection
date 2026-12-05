@@ -110,6 +110,28 @@ describe("adapters/storage.js 读写降级", () => {
     expect(readStorage(KEY)).toBeNull();
   });
 
+  it("其他标签页直接删除 localStorage 键（登出/401）后读取返回 null，不复活本标签页内存镜像", () => {
+    const backing = new Map();
+    useLocalStorage({
+      getItem: (key) => (backing.has(key) ? backing.get(key) : null),
+      setItem: (key, value) => backing.set(key, value),
+      removeItem: (key) => backing.delete(key),
+    });
+    writeStorage(KEY, { token: "STALE" });
+    // 绕过 removeStorage：模拟另一个标签页登出/401 删掉了会话键，本标签页内存镜像仍在。
+    globalThis.localStorage.removeItem(KEY);
+    expect(readStorage(KEY), "localStorage 可读时它是唯一事实源，null 意味着别处已登出").toBeNull();
+    // 内存副本也必须同步失效：localStorage 随后不可用也不能读回旧会话。
+    delete globalThis.localStorage;
+    expect(readStorage(KEY)).toBeNull();
+  });
+
+  it("localStorage 不存在时读取降级到 memoryStorage 副本", () => {
+    delete globalThis.localStorage;
+    writeStorage(KEY, { memory: "only" });
+    expect(readStorage(KEY)).toEqual({ memory: "only" });
+  });
+
   it("JSON.stringify 得到 undefined 时按删除处理，不写入 \"undefined\"", () => {
     const backing = new Map();
     let setCalls = 0;

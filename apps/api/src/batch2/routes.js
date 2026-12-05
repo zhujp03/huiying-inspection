@@ -902,8 +902,8 @@ export function registerBatch2Routes(app, { pool, config }) {
       const state = await advanceCampaignOverdue(client, campaignRef.campaign_id);
       const assignment = state.assignments.find((item) => item.id === assignmentId);
       if (!assignment || !["draft", "assigned"].includes(assignment.status) || Number(assignment.revision) !== body.revision) throw app.jundeAuth.businessError("REVISION_CONFLICT", "内容已更新，请刷新后重试", 409);
-      // 已发布指派只在执行窗口内可调整必点菜：未到开始时间（或已逾期，由上一步覆盖）一律拒绝；draft 属发布前配置，不受时间窗限制。
-      if (assignment.status === "assigned" && new Date(assignment.starts_at) > new Date()) throw app.jundeAuth.businessError("ASSIGNMENT_NOT_EDITABLE", "任务尚未开始，暂不能修改必点菜", 409);
+      // 已发布指派只能在开始时间之前调整必点菜：到达/超过开始时间即锁定（逾期由上一步 advance 落出白名单）；draft 属发布前配置，不受时间窗限制。
+      if (assignment.status === "assigned" && new Date(assignment.starts_at) <= new Date()) throw app.jundeAuth.businessError("ASSIGNMENT_NOT_EDITABLE", "已发布任务只能在开始前调整必点菜", 409);
       await client.query("DELETE FROM assignment_dish_requirements WHERE assignment_id=$1", [assignmentId]);
       for (const [index, item] of body.items.entries()) await client.query("INSERT INTO assignment_dish_requirements (id,assignment_id,planned_name,quantity,required,allow_substitution,sort_order) VALUES ($1,$2,$3,$4,$5,$6,$7)", [uuidv7(), assignmentId, item.plannedName, item.quantity, item.required, item.allowSubstitution, index + 1]);
       const result = await client.query("UPDATE audit_assignments SET revision=revision+1,updated_at=now() WHERE id=$1 RETURNING *", [assignmentId]);

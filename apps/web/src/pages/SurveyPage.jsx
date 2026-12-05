@@ -394,11 +394,18 @@ export function SurveyPage({ routeCategory = "" }) {
     putAnswers(nextAnswers);
     setSyncMessage("正在保存…");
     saveDraft(routeMetaRef.current, { answers: nextAnswers }); // 本地先行（R37）
+    // 未落库前也算「待补发」：连点时前一题先成功、后一题仍在队列中，不得把含后一题
+    // 乐观答案的草稿整体置已同步（语义同 miniapp score() 的 pendingResync.add）。
+    pendingResyncRef.current.add(questionId);
     const task = scoreQueueRef.current.then(async () => {
+      // 页面已卸载：本地草稿已先行保存（synced:false），重进问卷页会自动补发；
+      // 排队中的后续题不再发请求。
+      if (unloadedRef.current) return;
       try {
         const result = await saveAnswer(routeMetaRef.current.attemptId, questionId, { answer: "scored", revision: routeMetaRef.current.revision });
         if (unloadedRef.current) return;
         routeMetaRef.current = { ...routeMetaRef.current, revision: result.revision };
+        pendingResyncRef.current.delete(questionId);
         if (pendingResyncRef.current.size === 0) {
           markDraftSynced(routeMetaRef.current, result.revision); // 无遗留待补发题才整体置已同步
         } else {

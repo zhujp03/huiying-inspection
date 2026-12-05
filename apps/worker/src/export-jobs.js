@@ -149,11 +149,13 @@ export async function runExportJobs({ pool, cos, leaseSeconds = 300, limit = 1 }
       let contentType = "text/csv; charset=utf-8";
       if (isDashboard) {
         // 看板导出的有效范围 = 创建时快照 ∩ 当前有效 user_data_scopes：快照条目须仍被当前范围覆盖，
-        // 交集为空（范围已收回）显式失败，绝不产出空文件；fetchDashboardStats 再按当前范围过滤行。
+        // 交集为空（范围已收回）显式失败，绝不产出空文件；统计只按该交集过滤，
+        // 避免任务排队后被扩权时按「当前范围」导出快照之外的门店。
         const currentScopes = (await pool.query("SELECT scope_type,region_id,store_id FROM user_data_scopes WHERE user_id=$1 AND revoked_at IS NULL", [job.requested_by])).rows;
-        if (!(await intersectScopeSnapshot(pool, job.scope_snapshot_json, currentScopes)).length) throw Object.assign(new Error("导出任务的数据范围已收回，已停止导出"), { code: EXPORT_SCOPE_EMPTY });
+        const effective = await intersectScopeSnapshot(pool, job.scope_snapshot_json, currentScopes);
+        if (!effective.length) throw Object.assign(new Error("导出任务的数据范围已收回，已停止导出"), { code: EXPORT_SCOPE_EMPTY });
         const filter = DashboardFilterSchema.parse(job.filters_json?.dashboardFilters || {});
-        const stats = await fetchDashboardStats(pool, filter, job.requested_by);
+        const stats = await fetchDashboardStats(pool, filter, job.requested_by, { effectiveScopes: effective });
         body = Buffer.from(await buildDashboardWorkbook(stats));
         fileName = `数据看板导出_${stats.range.from}_${stats.range.to}.xlsx`;
         contentType = XLSX_CONTENT_TYPE;

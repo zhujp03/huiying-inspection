@@ -111,15 +111,15 @@ async function main() {
         maxConcurrency: config.OCR_WORKER_MAX_CONCURRENCY,
       });
       if (outcome.claimed > 0 || outcome.queuedCount > 0) console.log("receipt OCR poll", JSON.stringify(outcome));
-    } catch (error) { console.error("receipt OCR poll failed", { code: error.code }); }
+    } catch (error) { console.error("receipt OCR poll failed", { code: error?.code }); }
   });
-  const timer = setInterval(() => tick().catch((error) => console.error("worker tick failed", { code: error.code })), 60_000);
-  const ocrTimer = setInterval(() => ocrTick().catch((error) => console.error("ocr tick failed", { code: error.code })), config.OCR_WORKER_POLL_INTERVAL_MS);
-  try { await tick(); } catch (error) { console.error("worker initial tick failed", { code: error.code }); }
-  try { await ocrTick(); } catch (error) { console.error("worker initial OCR tick failed", { code: error.code }); }
+  const timer = setInterval(() => tick().catch((error) => console.error("worker tick failed", { code: error?.code })), 60_000);
+  const ocrTimer = setInterval(() => ocrTick().catch((error) => console.error("ocr tick failed", { code: error?.code })), config.OCR_WORKER_POLL_INTERVAL_MS);
+  try { await tick(); } catch (error) { console.error("worker initial tick failed", { code: error?.code }); }
+  try { await ocrTick(); } catch (error) { console.error("worker initial OCR tick failed", { code: error?.code }); }
   // 心跳与告警数据源：metrics 的 worker_heartbeat_age_seconds 依赖该行。
-  try { await recordJobRun("worker_heartbeat"); } catch (error) { console.error("worker heartbeat failed", { code: error.code }); }
-  const heartbeatTimer = setInterval(() => recordJobRun("worker_heartbeat").catch((error) => console.error("worker heartbeat failed", { code: error.code })), 60_000);
+  try { await recordJobRun("worker_heartbeat"); } catch (error) { console.error("worker heartbeat failed", { code: error?.code }); }
+  const heartbeatTimer = setInterval(() => recordJobRun("worker_heartbeat").catch((error) => console.error("worker heartbeat failed", { code: error?.code })), 60_000);
   const shutdown = createShutdownHandler({ timers: [timer, ocrTimer, heartbeatTimer], inflight: () => [tickGate.inflight, ocrGate.inflight], pool });
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
@@ -133,4 +133,5 @@ export function isWorkerEntrypoint({ argv1 = process.argv[1], moduleUrl = import
   try { return realpathSync(resolve(argv1)) === realpathSync(fileURLToPath(moduleUrl)); }
   catch { return pathToFileURL(resolve(argv1)).href === moduleUrl; }
 }
-if (isWorkerEntrypoint()) await main();
+// 入口失败兜底：结构化日志 + 非零码退出，避免未处理拒绝只留下裸堆栈。
+if (isWorkerEntrypoint()) main().catch((error) => { console.error("worker main failed", { code: error?.code, message: error?.message }); process.exit(1); });

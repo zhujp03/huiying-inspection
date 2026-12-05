@@ -35,7 +35,7 @@ export function monthRange(from, to) {
   return months;
 }
 
-function baseConditions(filter, userId, params) {
+function baseConditions(filter, userId, params, effectiveScopes) {
   params.push(filter.from, filter.to);
   // 显式按北京时间取自然日边界：依赖会话时区时，UTC 部署下北京时间 00:00-07:59 的提交会串到前一天/前一月。
   const conditions = ["sv.submitted_at >= ($1::date::timestamp AT TIME ZONE 'Asia/Shanghai')", "sv.submitted_at < (($2::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')"];
@@ -46,15 +46,24 @@ function baseConditions(filter, userId, params) {
       conditions.push(`${column} = $${params.length}::uuid`);
     }
   }
-  params.push(userId);
-  conditions.push(`EXISTS (SELECT 1 FROM user_data_scopes scope WHERE scope.user_id = $${params.length} AND scope.revoked_at IS NULL AND
+  // 范围条件：默认回查发起人当前 user_data_scopes（管理后台看板接口行为不变）；
+  // worker 导出传入 effectiveScopes（创建时快照 ∩ 当前范围）时改按该数组过滤，空数组恒不命中（fail-closed），
+  // 避免任务排队后被扩权时按「当前范围」导出快照之外的门店。
+  if (effectiveScopes !== undefined) {
+    params.push(JSON.stringify(effectiveScopes));
+    conditions.push(`EXISTS (SELECT 1 FROM jsonb_to_recordset($${params.length}::jsonb) AS scope(scope_type text,region_id uuid,store_id uuid) WHERE
+      scope.scope_type='all' OR (scope.scope_type='region' AND (scope.region_id=r.id OR scope.region_id=r.parent_id OR scope.region_id=(SELECT parent_id FROM regions WHERE id=r.parent_id))) OR (scope.scope_type='store' AND scope.store_id=s.id))`);
+  } else {
+    params.push(userId);
+    conditions.push(`EXISTS (SELECT 1 FROM user_data_scopes scope WHERE scope.user_id = $${params.length} AND scope.revoked_at IS NULL AND
     (scope.scope_type='all' OR (scope.scope_type='region' AND (scope.region_id=r.id OR scope.region_id=r.parent_id OR scope.region_id=(SELECT parent_id FROM regions WHERE id=r.parent_id))) OR (scope.scope_type='store' AND scope.store_id=s.id)))`);
+  }
   return conditions;
 }
 
-export async function fetchDashboardStats(pool, filter, userId) {
+export async function fetchDashboardStats(pool, filter, userId, options = {}) {
   const params = [];
-  const whereSql = `WHERE ${baseConditions(filter, userId, params).join(" AND ")}`;
+  const whereSql = `WHERE ${baseConditions(filter, userId, params, options.effectiveScopes).join(" AND ")}`;
 
   const trendRows = await pool.query(`SELECT ${MONTH_EXPR} AS month, count(*)::int submissions, SUM(sv.total_score) awarded, SUM(sv.max_score) max_score
     ${FROM_JOINS} ${whereSql} GROUP BY 1 ORDER BY 1`, params);

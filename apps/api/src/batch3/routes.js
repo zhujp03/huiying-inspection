@@ -375,9 +375,13 @@ export function registerBatch3Routes(app, { pool, cos, config }) {
     if (!result.rows[0]) throw app.jundeAuth.businessError("EDIT_SESSION_NOT_FOUND", "编辑会话不存在", 404);
     return result.rows[0];
   };
+  // 证据对象清理入队（worker 提交后异步删文件）。attachment_id 唯一（行从不删除），因此必须 upsert：
+  // 同一附件 failed 复位（旧 key 入队）后再软删时，新 key 会被 DO NOTHING 静默吞掉、真实对象永久泄漏；
+  // 重新排队让任务始终指向当前 storage_key。running 行由 worker 持有租约，绝不覆盖。
   const enqueueCleanup = async (client, attachments) => {
-    for (const attachment of attachments) await client.query(`INSERT INTO object_cleanup_jobs (id,attachment_id,storage_key,status)
-      VALUES ($1,$2,$3,'queued') ON CONFLICT (attachment_id) DO NOTHING`, [uuidv7(), attachment.id, attachment.storage_key]);
+    for (const attachment of attachments) await client.query(`INSERT INTO object_cleanup_jobs (id,attachment_id,storage_key,status) VALUES ($1,$2,$3,'queued')
+      ON CONFLICT (attachment_id) DO UPDATE SET storage_key=EXCLUDED.storage_key,status='queued',next_attempt_at=now(),completed_at=NULL,locked_by=NULL,lease_expires_at=NULL,updated_at=now()
+      WHERE object_cleanup_jobs.status IN ('queued','succeeded','retryable_failed')`, [uuidv7(), attachment.id, attachment.storage_key]);
   };
   const discardStagedEvidence = async (client, editSessionId) => {
     const discarded = await client.query(`UPDATE question_evidence_attachments
@@ -586,6 +590,8 @@ export function registerBatch3Routes(app, { pool, cos, config }) {
         if (["staged_ready", "active", "deleted"].includes(attachment.status) || verifying) throw app.jundeAuth.businessError("EVIDENCE_UPLOAD_CONFLICT", "该文件已上传或正在校验，请勿重复上传", 409);
         if (attachment.status === "failed") {
           // 失败重试换新对象 key 与凭据：旧对象可能已被写入、旧 nonce 也可能被校验租约污染。
+          // 轮换前先把旧 key 入队回收，否则旧对象永不清理（attachment_id 唯一，后续软删只会指向新 key）。
+          await enqueueCleanup(client, [attachment]);
           attachment = (await client.query(`UPDATE question_evidence_attachments SET status='staged_uploading',storage_key=$2,upload_nonce=$3,duration_seconds=$4,verification_locked_by=NULL,verification_lease_expires_at=NULL,updated_at=now()
             WHERE id=$1 RETURNING *`, [attachment.id, `attempts/${attemptId}/question-evidence/${uuidv7()}/${cos.newObjectSuffix()}`, uuidv7(), body.durationSeconds || null])).rows[0];
         }
@@ -660,9 +666,10 @@ export function registerBatch3Routes(app, { pool, cos, config }) {
       });
     } catch (error) {
       // 失败态与租约释放必须在主事务回滚之外独立落库：否则 60 秒租约泄漏，客户端重试只会一直 202。
-      if (error?.code === "QUESTIONNAIRE_LOCKED" || error?.code === "EDIT_SESSION_EXPIRED") {
-        await app.jundeAuth.transaction(async (client) => client.query("UPDATE question_evidence_attachments SET status='failed',verification_locked_by=NULL,verification_lease_expires_at=NULL,updated_at=now() WHERE id=$1 AND verification_locked_by=$2", [attachmentId, leaseOwner]));
-      }
+      // 统一收口：持租约期间的任何失败都释放本请求的租约（WHERE locked_by 防止误清刚被别的请求接管的租约）；
+      // 确定性失败（问卷已锁/会话过期）在释放的同时置 failed。释放语句失败不得掩盖原始错误。
+      const deterministic = error?.code === "QUESTIONNAIRE_LOCKED" || error?.code === "EDIT_SESSION_EXPIRED";
+      await app.jundeAuth.transaction((client) => client.query(`UPDATE question_evidence_attachments SET verification_locked_by=NULL,verification_lease_expires_at=NULL${deterministic ? ",status='failed'" : ""},updated_at=now() WHERE id=$1 AND verification_locked_by=$2`, [attachmentId, leaseOwner])).catch(() => {});
       throw error;
     }
   });

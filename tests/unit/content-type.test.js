@@ -15,8 +15,15 @@ const ID3_HEADER = Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 
 const ID3_MP3_BYTES = Buffer.concat([ID3_HEADER, MPEG_FRAME, Buffer.alloc(64, 0x55)]);
 // ID3 头声明 5 字节标签体（全零填充），帧同步在 10+5 之后。
 const ID3_PADDED_MP3_BYTES = Buffer.concat([Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05]), Buffer.alloc(5, 0), MPEG_FRAME, Buffer.alloc(64, 0x66)]);
-// ID3v2.2 头（9 字节，3 字节普通大端大小 4）+ 4 字节标签体 + 合法帧：版本字节决定长度字段宽度。
-const ID3V22_MP3_BYTES = Buffer.concat([Buffer.from([0x49, 0x44, 0x33, 0x02, 0x00, 0x00, 0x00, 0x00, 0x04]), Buffer.alloc(4, 0x20), MPEG_FRAME, Buffer.alloc(64, 0x77)]);
+// ID3v2.2 头：规范与 v2.3/v2.4 一致，10 字节主标签头 + 字节 6-9 的 4 字节 syncsafe 大小（4）。
+// 修复前的夹具按错误前提造了「9 字节头 + 3 字节普通大小」，会把正常 v2.2 录音误判为非 MP3。
+const ID3V22_MP3_BYTES = Buffer.concat([Buffer.from([0x49, 0x44, 0x33, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04]), Buffer.alloc(4, 0x20), MPEG_FRAME, Buffer.alloc(64, 0x77)]);
+// ID3v2.2 多字节 syncsafe 大小（0x00012A = 298 ≥ 128）：标签体跨字节后仍要落到帧同步。
+const ID3V22_LARGE_TAG_MP3_BYTES = Buffer.concat([Buffer.from([0x49, 0x44, 0x33, 0x02, 0x00, 0x00, 0x00, 0x00, 0x02, 0x2a]), Buffer.alloc(298, 0x30), MPEG_FRAME, Buffer.alloc(64, 0x99)]);
+// ID3v2.2 头声明大小（0x00010000）远超 buffer：偏移越界后绝不能误判为 MP3。
+const ID3V22_OVERSIZED_TAG_BYTES = Buffer.concat([Buffer.from([0x49, 0x44, 0x33, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00]), Buffer.alloc(16, 0x30), MPEG_FRAME]);
+// ID3v2.3 flags 0x10：footer 只对 v2.4 有定义，v2.3 的该位不得额外跳过 10 字节。
+const ID3V23_FLAG_0X10_MP3_BYTES = Buffer.concat([Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00]), MPEG_FRAME, Buffer.alloc(64, 0xaa)]);
 // ID3v2.4 头（footer 标志 0x10，大小 0）+ 10 字节 footer + 合法帧：footer 不计入标签大小，需额外跳过。
 const ID3V24_FOOTER_MP3_BYTES = Buffer.concat([Buffer.from([0x49, 0x44, 0x33, 0x04, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00]), Buffer.alloc(10, 0), MPEG_FRAME, Buffer.alloc(64, 0x88)]);
 // ftyp 位于 offset 4：mp4/m4a 共用容器。
@@ -37,8 +44,20 @@ describe("detectEvidenceContent", () => {
     expect(detectEvidenceContent(ID3V24_FOOTER_MP3_BYTES)).toBe("mp3");
   });
 
-  it("按版本字节解析 ID3v2.2 标签（9 字节头 + 3 字节大小）后仍识别为 mp3", () => {
+  it("按规范解析 ID3v2.2 标签（10 字节头 + 4 字节 syncsafe 大小）后仍识别为 mp3", () => {
     expect(detectEvidenceContent(ID3V22_MP3_BYTES)).toBe("mp3");
+  });
+
+  it("识别 ID3v2.2 的 syncsafe 多字节大小（标签体 ≥128 字节）", () => {
+    expect(detectEvidenceContent(ID3V22_LARGE_TAG_MP3_BYTES)).toBe("mp3");
+  });
+
+  it("ID3v2.2 头声明大小超出 buffer 时不误判为 mp3", () => {
+    expect(detectEvidenceContent(ID3V22_OVERSIZED_TAG_BYTES)).toBeNull();
+  });
+
+  it("footer 只对 ID3v2.4 生效：v2.3 的 flags 0x10 不得额外跳过 10 字节", () => {
+    expect(detectEvidenceContent(ID3V23_FLAG_0X10_MP3_BYTES)).toBe("mp3");
   });
 
   it("拒绝 ID3 开头但没有合法帧同步的伪造文本", () => {

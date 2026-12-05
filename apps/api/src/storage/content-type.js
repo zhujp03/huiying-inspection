@@ -16,22 +16,18 @@ const isMpegLayer3Frame = (body, offset) => {
   return version !== 0x01 && layer === 0x01 && bitrate !== 0x0f && sampleRate !== 0x03;
 };
 
-// ID3v2：v2.2 是 9 字节头 + 3 字节普通大端大小；v2.3/v2.4 是 10 字节头 + 4 字节 syncsafe 大小
-// （v2.4 flags 0x10 表示 10 字节 footer）。跳过标签与零填充后必须落到真实帧同步——
-// “ID3” + 纯文本不再冒充 MP3，带标签的正常录音不受影响。
+// ID3v2：v2.2/v2.3/v2.4 的主标签头都是 10 字节 + 字节 6-9 的 4 字节 syncsafe 大小（每字节最高位必须为 0）；
+// footer（其后 10 字节）只在 v2.4 的 flags 0x10 生效，v2.2/v2.3 的该位无此含义。
+// 跳过标签与零填充后必须落到真实帧同步——"ID3" + 纯文本不再冒充 MP3，带标签的正常录音不受影响。
 const isId3TaggedMp3 = (body) => {
   if (body.length < 10) return false;
-  let offset;
-  if (body[3] === 0x02) {
-    offset = 9 + ((body[6] << 16) | (body[7] << 8) | body[8]);
-  } else {
-    let tagSize = 0;
-    for (let index = 6; index <= 9; index += 1) {
-      if (body[index] >= 0x80) return false;
-      tagSize = (tagSize << 7) | body[index];
-    }
-    offset = 10 + tagSize + (body[5] & 0x10 ? 10 : 0);
+  let tagSize = 0;
+  for (let index = 6; index <= 9; index += 1) {
+    if (body[index] >= 0x80) return false;
+    tagSize = (tagSize << 7) | body[index];
   }
+  const hasFooter = body[3] === 0x04 && (body[5] & 0x10) !== 0;
+  let offset = 10 + tagSize + (hasFooter ? 10 : 0);
   while (offset < body.length && body[offset] === 0) offset += 1;
   return isMpegLayer3Frame(body, offset);
 };

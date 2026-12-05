@@ -77,7 +77,7 @@ async function insertQuestionSet(versionId) {
   }
 }
 
-async function createExecutableAssignment(app, headers, versionId, userId, regionId, window = {}) {
+async function createExecutableAssignment(app, headers, versionId, userId, regionId, window = {}, dishes = []) {
   await insertQuestionSet(versionId);
   expect((await app.inject({ method: "POST", url: `/api/admin/questionnaire-versions/${versionId}/publish`, headers, payload: { revision: 0 } })).statusCode).toBe(200);
   const startsAt = window.startsAt || new Date(Date.now() - 60_000).toISOString();
@@ -87,7 +87,14 @@ async function createExecutableAssignment(app, headers, versionId, userId, regio
   expect(campaign.statusCode).toBe(201);
   const assignment = await app.inject({ method: "POST", url: `/api/admin/campaigns/${campaign.json().campaign.id}/assignments`, headers: { ...headers, "idempotency-key": uuidv7() }, payload: { inspectorId: userId, questionnaireVersionId: versionId, taskType: "secret", startsAt, dueAt, budgetLimit: 0, receiptRequired: false, specialInstruction: "", campaignRevision: 0 } });
   expect(assignment.statusCode).toBe(201);
-  const published = await app.inject({ method: "POST", url: `/api/admin/campaigns/${campaign.json().campaign.id}/publish`, headers: { ...headers, "idempotency-key": uuidv7() }, payload: { revision: 1 } });
+  // 已发布指派只能在开始前调整必点菜：必点菜必须在 draft 阶段（发布之前）写入，发布后即锁定。
+  if (dishes.length) {
+    const saved = await app.inject({ method: "PUT", url: `/api/admin/assignments/${assignment.json().id}/dish-requirements`, headers: { ...headers, "idempotency-key": uuidv7() }, payload: { revision: Number(assignment.json().revision), items: dishes } });
+    expect(saved.statusCode, saved.body).toBe(200);
+  }
+  // 配菜写入同样推进父任务 revision，发布必须带最新值。
+  const campaignRevision = Number((await pool.query("SELECT revision FROM audit_campaigns WHERE id=$1", [campaign.json().campaign.id])).rows[0].revision);
+  const published = await app.inject({ method: "POST", url: `/api/admin/campaigns/${campaign.json().campaign.id}/publish`, headers: { ...headers, "idempotency-key": uuidv7() }, payload: { revision: campaignRevision } });
   expect(published.statusCode, published.body).toBe(200);
   const current = await pool.query("SELECT revision FROM audit_assignments WHERE id=$1", [assignment.json().id]);
   return { campaignId: campaign.json().campaign.id, assignmentId: assignment.json().id, assignmentRevision: Number(current.rows[0].revision) };
@@ -457,8 +464,7 @@ describe.sequential("PostgreSQL Batch 2 constraints", () => {
       createPreviewUrl: async () => ({ url: "https://private.example.test/preview", expiresAt: new Date(Date.now() + 60_000).toISOString() }),
     };
     const { app, headers, versionId, userId, regionId } = await createAdminApp(storage);
-    const executable = await createExecutableAssignment(app, headers, versionId, userId, regionId);
-    expect((await app.inject({ method: "PUT", url: `/api/admin/assignments/${executable.assignmentId}/dish-requirements`, headers: { ...headers, "idempotency-key": uuidv7() }, payload: { revision: executable.assignmentRevision, items: [{ plannedName: "招牌菜", quantity: 1, required: true, allowSubstitution: false }] } })).statusCode).toBe(200);
+    const executable = await createExecutableAssignment(app, headers, versionId, userId, regionId, {}, [{ plannedName: "招牌菜", quantity: 1, required: true, allowSubstitution: false }]);
     const login = await app.inject({ method: "POST", url: "/api/auth/login", payload: { username: "BatchTwo", password: "a-secure-password" } });
     const inspectorHeaders = { authorization: `Bearer ${login.json().accessToken}` };
     await app.inject({ method: "POST", url: `/api/assignments/${executable.assignmentId}/check-in`, headers: inspectorHeaders, payload: { latitude: 31.2304, longitude: 121.4737, accuracy: 10, capturedAt: new Date().toISOString() } });
@@ -499,8 +505,7 @@ describe.sequential("PostgreSQL Batch 2 constraints", () => {
       readObject: async () => Buffer.from("receipt-bytes"),
     };
     const { app, headers, versionId, userId, regionId } = await createAdminApp(storage);
-    const executable = await createExecutableAssignment(app, headers, versionId, userId, regionId);
-    expect((await app.inject({ method: "PUT", url: `/api/admin/assignments/${executable.assignmentId}/dish-requirements`, headers: { ...headers, "idempotency-key": uuidv7() }, payload: { revision: executable.assignmentRevision, items: [{ plannedName: "招牌菜", quantity: 1, required: true, allowSubstitution: false }] } })).statusCode).toBe(200);
+    const executable = await createExecutableAssignment(app, headers, versionId, userId, regionId, {}, [{ plannedName: "招牌菜", quantity: 1, required: true, allowSubstitution: false }]);
     const login = await app.inject({ method: "POST", url: "/api/auth/login", payload: { username: "BatchTwo", password: "a-secure-password" } });
     const inspectorHeaders = { authorization: `Bearer ${login.json().accessToken}` };
     await app.inject({ method: "POST", url: `/api/assignments/${executable.assignmentId}/check-in`, headers: inspectorHeaders, payload: { latitude: 31.2304, longitude: 121.4737, accuracy: 10, capturedAt: new Date().toISOString() } });

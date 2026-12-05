@@ -87,6 +87,8 @@ export function parseReceiptLines(lines) {
     const two = text.match(twoAmount);
     if (two) {
       pushCandidate(candidates, { name: two[1], quantity: resolveQuantity(two), unitPriceCents: cents(two[4]), lineTotalCents: cents(two[5]), sourceText: text, ...row });
+      // 单行已完整成菜也要标记 consumed：否则下一行以数量开头时，D 分支会把本行残留文本再次拼进候选（重复/污染名称）。
+      consumed.add(index);
       continue;
     }
     // B. 单金额行：name <数量>x <行总价>（单价=行总价/数量，仅当整除为整数分时推算）
@@ -95,6 +97,7 @@ export function parseReceiptLines(lines) {
       const lineTotalCents = cents(one[4]);
       const quantity = resolveQuantity(one);
       pushCandidate(candidates, { name: one[1], quantity, unitPriceCents: quantity > 0 && lineTotalCents % quantity === 0 ? lineTotalCents / quantity : null, lineTotalCents, sourceText: text, ...row });
+      consumed.add(index);
       continue;
     }
     // C. 无数量行：name lineTotal（数量视为 1，单价=行总价）
@@ -102,6 +105,7 @@ export function parseReceiptLines(lines) {
     if (plain) {
       const lineTotalCents = cents(plain[2]);
       pushCandidate(candidates, { name: plain[1], quantity: 1, unitPriceCents: lineTotalCents, lineTotalCents, sourceText: text, ...row });
+      consumed.add(index);
       continue;
     }
   }

@@ -35,6 +35,23 @@ describe("receipt parser", () => {
     expect(candidates[0]).toMatchObject({ normalizedName: "凉菜拼盘", quantity: 1, unitPriceCents: 2500, lineTotalCents: 2500 });
   });
 
+  // 单行菜品已完整成菜：后续「数量/金额开头」的行不得再把它当「只有文字的菜名」拼一次。
+  it("does not re-concatenate a two-amount dish row into the next quantity line (branch A)", () => {
+    const candidates = parseReceiptLines([line("宫保鸡丁 1x 38 38"), line("2x 20 40")]);
+    expect(candidates.map((candidate) => candidate.normalizedName)).toEqual(["宫保鸡丁"]);
+  });
+
+  it("does not re-concatenate a single-amount dish row into the next quantity line (branch B)", () => {
+    const candidates = parseReceiptLines([line("宫保鸡丁 x2 76.00"), line("2x 20 40")]);
+    expect(candidates.map((candidate) => candidate.normalizedName)).toEqual(["宫保鸡丁"]);
+  });
+
+  it("does not re-concatenate a plain amount dish row into the next quantity line (branch C)", () => {
+    const candidates = parseReceiptLines([line("凉菜拼盘 25.00"), line("2x 20 40")]);
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]).toMatchObject({ normalizedName: "凉菜拼盘", quantity: 1, lineTotalCents: 2500 });
+  });
+
   it("parses real PaddleOCR output shape (x-before-quantity, spaces, cross-line splits)", () => {
     const candidates = parseReceiptLines([
       line("君德餐厅", 0.99), line("消费小票", 0.99), line("宫保鸡丁 x1 38.00", 0.95), line("清蒸鲈鱼 x1 88.00", 0.95),

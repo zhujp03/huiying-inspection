@@ -181,4 +181,31 @@ describe.sequential("PostgreSQL export region scope and dashboard intersection",
     expect(failed.rows[0]).toMatchObject({ status: "failed", failure_code: EXPORT_SCOPE_EMPTY, storage_key: null });
     expect(cos.uploaded).toHaveLength(uploadsBefore);
   });
+
+  test("看板导出任务排队后管理员扩权：仍受创建时快照范围约束", async () => {
+    const cos = fakeCos();
+    const requester = await insertUser("DashExpand");
+    const versionId = await insertQuestionnaire(requester);
+    const treeA = await insertRegionTree("戊", requester, { storeName: "原范围门店", businessNo: "S-EXP-A" });
+    const treeB = await insertRegionTree("己", requester, { storeName: "扩权门店", businessNo: "S-EXP-B" });
+    await insertSubmission({ storeId: treeA.storeId, versionId, userId: requester, businessNo: "EXP-A", submittedAt: new Date("2026-07-15T10:00:00+08:00") });
+    await insertSubmission({ storeId: treeB.storeId, versionId, userId: requester, businessNo: "EXP-B", submittedAt: new Date("2026-07-16T10:00:00+08:00") });
+    // 创建任务时管理员只有区域 A，快照只含 A 的门店
+    await pool.query("INSERT INTO user_data_scopes (id,user_id,scope_type,region_id) VALUES ($1,$2,'region',$3)", [uuidv7(), requester, treeA.districtId]);
+    await insertJob({
+      userId: requester, jobKind: "dashboard",
+      snapshot: [{ scope_type: "store", store_id: treeA.storeId }],
+      dashboardFilters: { from: "2026-07-01", to: "2026-08-31" },
+    });
+    // 任务排队后管理员被扩权到区域 B（上传前范围已放大，导出绝不能因此多导出门店）
+    await pool.query("INSERT INTO user_data_scopes (id,user_id,scope_type,region_id) VALUES ($1,$2,'region',$3)", [uuidv7(), requester, treeB.districtId]);
+    expect(await runExportJobs({ pool, cos })).toMatchObject({ claimed: 1, completed: 1, failed: 0 });
+    const workbook = await workbookOf(cos.uploaded[0]);
+    const storeSheet = workbook.getWorksheet("门店月度得分");
+    const values = [];
+    for (let row = 1; row <= storeSheet.rowCount; row += 1) for (let column = 1; column <= storeSheet.columnCount; column += 1) values.push(String(storeSheet.getRow(row).getCell(column).value ?? ""));
+    const text = values.join("\n");
+    expect(text).toContain("原范围门店");
+    expect(text).not.toContain("扩权门店"); // 快照 ∩ 当前范围 = 原快照（扩权不回溯放大已排队任务）
+  });
 });

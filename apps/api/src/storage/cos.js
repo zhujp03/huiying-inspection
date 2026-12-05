@@ -151,6 +151,9 @@ export function createCosProvider(config, clock = () => new Date(), logger = con
   };
   const createPostTarget = ({ key, sizeBytes, uploadNonce, contentType }) => {
     assertConfigured();
+    // 大小会签进 POST Policy 的 content-length-range：非安全整数/非正数直接拒绝，绝不把非法值写进策略
+    const size = Number(sizeBytes);
+    if (!Number.isSafeInteger(size) || size < 1) throw Object.assign(new Error("文件大小不合法"), { code: "EVIDENCE_FILE_INVALID", statusCode: 422, isBusinessError: true });
     const credentials = provider.peekCredentials();
     const now = clock();
     const uploadTtlMs = Math.max(60, Math.min(300, Number(config.COS_UPLOAD_TTL_SECONDS || 300))) * 1000;
@@ -161,7 +164,7 @@ export function createCosProvider(config, clock = () => new Date(), logger = con
       expiration: expiresAt.toISOString(),
       conditions: [
         { bucket: config.COS_EVIDENCE_BUCKET }, { key }, { "x-cos-meta-upload-nonce": uploadNonce }, { "x-cos-meta-declared-content-type": contentType },
-        ["content-length-range", sizeBytes, sizeBytes], { "q-sign-algorithm": "sha1" }, { "q-ak": credentials.secretId }, { "q-sign-time": keyTime },
+        ["content-length-range", size, size], { "q-sign-algorithm": "sha1" }, { "q-ak": credentials.secretId }, { "q-sign-time": keyTime },
       ],
     };
     const encodedPolicy = Buffer.from(JSON.stringify(policy)).toString("base64");
@@ -197,7 +200,9 @@ export function createCosProvider(config, clock = () => new Date(), logger = con
     const credentials = await provider.getCredentials();
     const now = clock();
     const expiresAt = new Date(Math.min(now.getTime() + config.COS_PREVIEW_TTL_SECONDS * 1000, credentials.expiresAt.getTime()));
-    if (expiresAt <= now) throw cosError("COS_CREDENTIALS_EXPIRED", "私有文件服务凭据已过期", 503, true);
+    const expiresSeconds = Math.floor((expiresAt.getTime() - now.getTime()) / 1000);
+    // 与 createExportDownloadUrl 同口径：临期凭证不签发链接（COS 要求 Expires >= 1，剩余不足 1 秒一生成即失效）
+    if (Number.isNaN(expiresAt.getTime()) || expiresSeconds < 1) throw cosError("COS_CREDENTIALS_EXPIRED", "私有文件服务凭据已过期，无法签发预览链接", 503, true);
     const declared = String(contentType || "").split(";")[0].trim().toLowerCase();
     const responseQuery = !declared ? { "response-content-disposition": "inline" } : (PREVIEW_CONTENT_TYPES.has(declared)
       ? { "response-content-type": declared, "response-content-disposition": "inline" }
@@ -205,7 +210,7 @@ export function createCosProvider(config, clock = () => new Date(), logger = con
     const data = await call("getObjectUrl", {
       Bucket: config.COS_EVIDENCE_BUCKET, Region: config.COS_REGION, Key: key, Sign: true, Protocol: "https:", Method: "GET",
       ...(versionId ? { VersionId: String(versionId) } : {}),
-      Expires: Math.floor((expiresAt.getTime() - now.getTime()) / 1000),
+      Expires: expiresSeconds,
       Query: responseQuery,
     });
     return { url: data.Url, expiresAt: expiresAt.toISOString() };

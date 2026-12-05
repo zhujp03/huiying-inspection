@@ -3,11 +3,24 @@ import { z } from "zod";
 import { authorizeAdmin, hasFullScope, storeScopeFilter } from "../auth/authorization.js";
 import { uuidv7 } from "../ids.js";
 
-// 严格日期：筛选值直接参与 timestamptz 比较，非法文本会触发 PG 500；先按 YYYY-MM-DD 且真实日期拦截（422）
-const IsoDateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "日期格式应为 YYYY-MM-DD").refine((value) => {
-  const [year, month, day] = value.split("-").map(Number);
+// 筛选值直接参与 timestamptz 比较，非法文本会触发 PG 500：先按 ISO 8601 文本精确匹配（不做 trim），
+// 再逐段校验真实日历/时间/时区范围（422）。后台 <input type="datetime-local"> 原样上送的
+// YYYY-MM-DDTHH:mm 及其带秒/小数秒/时区的形式都是合法值；校验通过后仍原样绑定 $n::timestamptz。
+const ISO_DATE_TIME_PATTERN = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(?:[Zz]|([+-])(\d{2}):(\d{2}))?)?$/;
+const IsoDateSchema = z.string().regex(ISO_DATE_TIME_PATTERN, "日期格式应为 YYYY-MM-DD 或 ISO 8601 日期时间").refine((value) => {
+  const match = ISO_DATE_TIME_PATTERN.exec(value);
+  if (!match) return false;
+  const [, yearText, monthText, dayText, hourText, minuteText, secondText, offsetSign, offsetHourText, offsetMinuteText] = match;
+  const [year, month, day] = [yearText, monthText, dayText].map(Number);
   const date = new Date(Date.UTC(year, month - 1, day));
-  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return false;
+  if (hourText !== undefined) {
+    if (Number(hourText) > 23 || Number(minuteText) > 59) return false;
+    if (secondText !== undefined && Number(secondText) > 59) return false;
+    // 时区偏移范围 ±14:00：超出后 PG 侧解析行为不可依赖，必须在入口拦下
+    if (offsetSign && (Number(offsetHourText) > 14 || Number(offsetMinuteText) > 59)) return false;
+  }
+  return !Number.isNaN(Date.parse(value));
 }, "日期不存在");
 // 提交记录列表筛选条件：文本字段模糊匹配，时间/得分率/问题数精确阈值；order 沿用游标列表约定
 const SubmissionsListQuerySchema = CursorPageSchema.extend({
@@ -126,9 +139,11 @@ const submissionInScope = (client, submissionId, userId) => client.query(`SELECT
 
 // 导出创建时冻结了当时的数据范围快照；下载前用当前 user_data_scopes 复核快照是否仍被覆盖
 // （范围收窄/收回后不再换取预签名链接）。region 范围按门店区域三层祖先链判定，与 storeScopeFilter 同口径。
+// 非全范围管理员缺少快照（缺失/空数组）时无法证明仍在范围内，一律拒绝（fail-closed）。
 const scopeSnapshotCovered = async (client, scopes, snapshot) => {
   if (hasFullScope(scopes)) return true;
-  for (const entry of Array.isArray(snapshot) ? snapshot : []) {
+  if (!Array.isArray(snapshot) || snapshot.length === 0) return false;
+  for (const entry of snapshot) {
     if (entry.scope_type === "all") return false;
     if (entry.scope_type === "region" && entry.region_id) {
       const chain = (await client.query("SELECT region.id,region.parent_id,grand.parent_id grandparent_id FROM regions region LEFT JOIN regions grand ON grand.id=region.parent_id WHERE region.id=$1", [entry.region_id])).rows[0];
